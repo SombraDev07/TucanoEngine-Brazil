@@ -1,0 +1,17 @@
+# TucanoEditor Target
+
+Target = TucanoEditor ;
+TargetType = exe ;
+
+# Enforce CRT
+_GlobCopt_CRT = -MT ;
+
+# Sandbox Editor Macro
+_CPP_OPT += -DTOOLS_ENABLED ;
+_C_OPT += -DTOOLS_ENABLED ;
+
+Sources = 
+  ../main.cpp
+;
+
+include $(Root)/prog/_jBuild/jBuild.jam ;

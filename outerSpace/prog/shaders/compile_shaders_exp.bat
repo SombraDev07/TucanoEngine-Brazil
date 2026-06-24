@@ -1,0 +1,3 @@
+@call ..\..\..\prog\_jBuild\make_tucano_tools_path.cmd
+@%TUCANO_CDK_DIR%\dsc2-stub-dev.exe shaders_tools_exp.blk -q -shaderOn  -no_sha1_cache -o ..\..\..\_output\shaders\%BRANCH%\outerSpace~exp %*
+@if %ERRORLEVEL% NEQ 0 exit /b 1

@@ -1,0 +1,543 @@
+include "random_color.dshl"
+include "rotation_palette_inc.dshl"
+include "riextra_per_instance.dshl"
+include "optional_puddle_access.dshl"
+include "rendinst_global_inc.dshl"
+include "clipmap.dshl"
+include "obstacles_inc.dshl"
+
+float4x4 jitteredCamPosToUnjitteredHistoryClip;
+
+hlsl { #define RENDINST_FLOAT_POS 1 } // for debug switching between floats and halfs
+hlsl { #include "rendinst.hlsli" }
+
+int instancing_type = 0;
+interval instancing_type : tm_vb < 1, pos_vb < 2,  pos_cb;
+
+int is_render_by_cells = 0;
+interval is_render_by_cells : no < 1, yes;
+
+int useBboxInCbuffer = 1 always_referenced;
+
+int ri_vertex_data_no = 18 always_referenced;
+
+int instance_cb_reg_no = 5;
+int perinst_cb_reg_no = 6;
+
+buffer ri_vertex_data;
+
+float4 params_validation_debug_color = (1, 0, 1, 16);
+
+float4 impostor_depth_proj = (0, 0, 1, 0);
+texture impostor_depth_slice;
+
+macro RENDINST_SW_VERTEX_FETCH(stage)
+  (stage) {
+    ri_vertex_data@buf : register(ri_vertex_data_no)
+    hlsl {
+      Buffer<float> ri_vertex_data@buf;
+    }
+  }
+  hlsl(stage) {
+    half4 unpackColor(uint value)
+    {
+      return half4((uint4(
+        value,
+        value >> 8,
+        value >> 16,
+        value >> 24
+      )).bgra & 0xFF) / 255.f;
+    }
+
+    float3 fetchVertexFloat3Attribute(uint byte_offset)
+    {
+      const uint offset = byte_offset >> 2;
+      return float3(
+        ri_vertex_data[offset],
+        ri_vertex_data[offset + 1],
+        ri_vertex_data[offset + 2]
+      );
+    }
+    half4 fetchVertexColor8Attribute(uint byte_offset)
+    {
+      return unpackColor(asuint(ri_vertex_data[byte_offset >> 2]));
+    }
+  }
+endmacro
+
+macro RENDINST_INSTANCING()
+  hlsl { #include <rendInst/riShaderConstBufferFlags.hlsli> }
+  // instance offset
+  (vs) {immediate_dword_count = 2;}
+  USE_ROTATION_PALETTE_ENCODING()
+
+  // changed per_instance_data buffer to use explicit @buf to not overlap with named resources
+  //
+  // @NOTE: even though when instancing_type == pos_cb this buffer is not used, we set it once for a range of
+  // calls, some of which have instancing_type == pos_cb, so we leave it in to reserve the register and save
+  // state changes.
+
+  //per cell render uses half4 data, sampling buffer is needed
+  if (((small_sampled_buffers == no) || (is_render_by_cells == yes)) && (rendinst_use_cell_sbuffer == off))
+  {
+    (vs) {
+      per_instance_data@buf : register(per_instance_data_no)
+      hlsl {
+        #define INSTANCING_BUFFERS\
+          Buffer<float4> per_instance_data@buf;
+      }
+    }
+  }
+  else
+  {
+    (vs) {
+      per_instance_data@buf : register(per_instance_data_no)
+      hlsl {
+        #define INSTANCING_BUFFERS\
+          StructuredBuffer<float4> per_instance_data@buf;
+      }
+    }
+  }
+
+  if (instancing_type == pos_cb)
+  {
+    (vs) {
+      // This is a hack to make shader compiler know about the hardcoded register used below,
+      // in the hlsl{...} block: `cbuffer perinst:register(b6)`.
+      // It's better to rework this into the preshader syntax etc., but those conditional defines...
+      dummy_perinst_cb@cbuf : register(perinst_cb_reg_no) hlsl { cbuffer dummy_perinst_cb@cbuf {}; }
+
+      instance_cb@cbuf : register(instance_cb_reg_no) hlsl {
+        cbuffer instance_cb@cbuf {
+          float4 per_instance_data[2048];
+        }
+      }
+    }
+  }
+
+  hlsl(vs) {
+
+    #ifndef INST_OFFSET_GETTER
+      ##if rendinst_render_type == ri_ex_only
+        #define INST_OFFSET_GETTER 0
+      ##else
+        uint inst_offset_getter()
+        {
+          uint val = get_immediate_dword_0();
+
+          ##if hardware.dx11 || hardware.dx12
+            // Only needed, if startInstanceLocation is not used.
+            BRANCH
+            if (val & INST_OFFSET_FLAG_USE_INDIRECTION)
+            {
+              // Additional indirection for GPU-generated offsets.
+              return 4 * loadBuffer(ri_additional_instance_offsets, val & INST_OFFSET_MASK_VALUE);
+            }
+          ##endif
+
+          return val;
+        }
+        #define INST_OFFSET_GETTER inst_offset_getter()
+      ##endif
+    #endif
+
+
+    #ifndef RENDINST_OPACITY
+    #define RENDINST_OPACITY 1
+     ##if hardware.ps4 || hardware.ps5
+     #define b6 c6
+     ##endif
+      cbuffer  perinst:register(b6)
+      {
+        float4 cb_cellxyz_min; // bbox: (x1,y1,z1)
+        float4 cb_cellxyz_size; // (x2-x1, y2-y1, z2-z1)
+        uint3  cb_inst_offset; uint cb_impostor_data_offset;
+
+        float4 cb_rendinst_opacity;
+        float4 cb_bounding_sphere;
+        float4 cb_ao_mul__cyl_rad; //rendinst_ao_mul / (bounding_sphere.z + 0.0001)  ___ 1./(0.1 + bounding_sphere.z*2)
+        float4 cb_shadow_impostor_sizes0;
+        float4 cb_shadow_impostor_sizes1;
+        float4 cb_shadow_impostor_sizes2;
+        float4 cb_shadow_impostor_sizes3;
+        float4 cb_rendinst_bbox__cross_dissolve_range;
+        float4 cb_rendinst_color_from;
+        float4 cb_rendinst_color_to;
+        float4 cb_rendinst_interaction_params;
+      };
+
+      #define ao_mul ao_mul__cyl_rad.x
+      #define cylinder_radius ao_mul__cyl_rad.y
+      #define rendinst_bbox (rendinst_bbox__cross_dissolve_range.xyz)
+      #define cross_dissolve_range (rendinst_bbox__cross_dissolve_range.w)
+
+      #define RENDINST_RESCALE (cellxyz_size.w)
+      #define RENDINST_RESCALE_OFS (cellxyz_min.w)
+      #define cell_bbox_xyz_min  (cellxyz_min.xyz)
+      #define cell_bbox_xyz_size  (cellxyz_size.xyz)
+      #define HW_INSTANCE_OFFSET(a) a.x += INST_OFFSET_GETTER
+      #define IMPOSTOR_DATA_OFFSET (impostor_data_offset)
+      #define IS_DYNAMIC_RI (is_dynamic)
+    #endif
+
+    #ifndef INSTANCE_ID_DIVISOR
+    #define INSTANCE_ID_DIVISOR 1
+    #endif
+    #ifndef PROCESS_OUTPUT
+    #define PROCESS_OUTPUT(a)
+    #endif
+    #ifndef GET_PER_DRAW_OFFSET
+    #define GET_PER_DRAW_OFFSET asuint(per_instance_data[instNo * 4 + INST_OFFSET_GETTER + 3].x) & 0x7FFFFFFF; // top bit stores isDynamic
+    #endif
+    #define FILL_PER_DRAW_DATA \
+      float4 cellxyz_min; \
+      float4 cellxyz_size; \
+      uint3  inst_offset; \
+      uint impostor_data_offset; \
+      float4 rendinst_opacity; \
+      float4 bounding_sphere; \
+      float4 ao_mul__cyl_rad; \
+      float  plodRadius; \
+      float4 shadow_impostor_sizes0; \
+      float4 shadow_impostor_sizes1; \
+      float4 shadow_impostor_sizes2; \
+      float4 shadow_impostor_sizes3; \
+      float4 rendinst_bbox__cross_dissolve_range; \
+      float4 rendinst_color_from; \
+      float4 rendinst_color_to; \
+      float4 rendinst_interaction_params; \
+      BRANCH if (!useCbufferParams)\
+        perDrawOffset = GET_PER_DRAW_OFFSET; \
+      useCbufferParams = useCbufferParams || (perDrawOffset == 0); \
+      useCbufferInstanceOffset = useCbufferInstanceOffset || (perDrawOffset == 0); \
+      BRANCH if (useCbufferInstanceOffset) \
+        inst_offset = cb_inst_offset.xyz; \
+      else \
+        inst_offset = asuint(perDrawInstanceData[perDrawOffset + 1].xyz); \
+      BRANCH if (useCbufferParams) \
+      { \
+        cellxyz_min = cb_cellxyz_min; \
+        cellxyz_size = cb_cellxyz_size; \
+        impostor_data_offset = cb_impostor_data_offset; \
+        rendinst_opacity = cb_rendinst_opacity; \
+        bounding_sphere = cb_bounding_sphere; \
+        ao_mul__cyl_rad = cb_ao_mul__cyl_rad; \
+        plodRadius = cb_shadow_impostor_sizes0.x; \
+        shadow_impostor_sizes0 = cb_shadow_impostor_sizes0; \
+        shadow_impostor_sizes1 = cb_shadow_impostor_sizes1; \
+        shadow_impostor_sizes2 = cb_shadow_impostor_sizes2; \
+        shadow_impostor_sizes3 = cb_shadow_impostor_sizes3; \
+        rendinst_bbox__cross_dissolve_range = cb_rendinst_bbox__cross_dissolve_range; \
+        rendinst_color_from = cb_rendinst_color_from; \
+        rendinst_color_to = cb_rendinst_color_to; \
+        rendinst_interaction_params = cb_rendinst_interaction_params; \
+      } \
+      else \
+      { \
+        cellxyz_min = perDrawInstanceData[perDrawOffset - 1]; \
+        cellxyz_size = perDrawInstanceData[perDrawOffset + 0]; \
+        impostor_data_offset = asuint(perDrawInstanceData[perDrawOffset + 1].w); \
+        rendinst_opacity = perDrawInstanceData[perDrawOffset + 2]; \
+        bounding_sphere = perDrawInstanceData[perDrawOffset + 3]; \
+        ao_mul__cyl_rad = perDrawInstanceData[perDrawOffset + 4]; \
+        plodRadius = perDrawInstanceData[perDrawOffset + 5].x; \
+        shadow_impostor_sizes0 = perDrawInstanceData[perDrawOffset + 5]; \
+        shadow_impostor_sizes1 = perDrawInstanceData[perDrawOffset + 6]; \
+        shadow_impostor_sizes2 = perDrawInstanceData[perDrawOffset + 7]; \
+        shadow_impostor_sizes3 = perDrawInstanceData[perDrawOffset + 8]; \
+        rendinst_bbox__cross_dissolve_range = perDrawInstanceData[perDrawOffset + 9]; \
+        rendinst_color_from = perDrawInstanceData[perDrawOffset + 10]; \
+        rendinst_color_to = perDrawInstanceData[perDrawOffset + 11]; \
+        rendinst_interaction_params = perDrawInstanceData[perDrawOffset + 12]; \
+      }
+
+    ##if  instancing_type == pos_cb
+      #undef INSTANCING_BUFFERS
+      #define INSTANCING_BUFFERS
+    ##endif
+
+    #if RENDINST_FLOAT_POS
+    #define RENDINST_APPLY_RESCALE(a)
+    #define RENDINST_APPLY_CELL_RESCALE(a)
+    #else
+    #define RENDINST_APPLY_RESCALE(a) a = a*RENDINST_RESCALE
+    #define RENDINST_APPLY_CELL_RESCALE(a) a.xyz = a.xyz*cell_bbox_xyz_size+cell_bbox_xyz_min
+    #endif
+
+    #if RIEXTRA_PER_INSTANCE_RENDER_DATA_ENABLED
+      #define GET_RIEXTRA_PER_INSTANCE_RENDER_DATA_OFFSET \
+        uint perInstanceRenderDataOffset = 0; \
+        uint perInstanceRenderDataFlags = 0; \
+        if (inst_offset2.y > 3) {\
+          uint flags_offset = asuint(per_instance_data[vbInd + 3].y);\
+          perInstanceRenderDataOffset = flags_offset&RIEXTRA_PER_INSTANCE_RENDER_OFFSET_MASK; \
+          perInstanceRenderDataFlags = (flags_offset&RIEXTRA_PER_INSTANCE_RENDER_DATA_FLAG_MASK)>>RIEXTRA_PER_INSTANCE_RENDER_DATA_FLAG_BIT_OFFSET; \
+        }
+    #else
+      #define GET_RIEXTRA_PER_INSTANCE_RENDER_DATA_OFFSET \
+        uint perInstanceRenderDataOffset = 0; \
+        uint perInstanceRenderDataFlags = 0;
+      float4 LOAD_RIEXTRA_PID(uint idx, uint data_flag, float4 def) { return def; }
+    #endif
+
+    ##if instancing_type == pos_vb || instancing_type == pos_cb
+
+    #define VB_PERFORM_POS_INSTANCING_BASE\
+      float3 worldLocalX = float3(pos_and_scale.w, 0., 0.);\
+      float3 worldLocalY = float3(0., pos_and_scale.w, 0.);\
+      float3 worldLocalZ = float3(0., 0., pos_and_scale.w);\
+      float3 worldLocalPos = pos_and_scale.xyz;\
+      float3 worldPos = localPos.xyz*pos_and_scale.w + worldLocalPos;\
+      float3 worldNormal = normalize(localNormal.xyz);\
+      float3 physBbox = float3(bounding_sphere.zwz*2);\
+      uint is_dynamic = 0;\
+      uint hashVal = 0;
+
+      ##if instancing_type == pos_cb
+      #define VB_PERFORM_INSTANCING\
+        uint instNo = uint(instance_id)/INSTANCE_ID_DIVISOR;\
+        uint voxelize_axis = uint(instance_id)%INSTANCE_ID_DIVISOR;\
+        bool useCbufferParams = (cb_inst_offset.z & RI_CBUFFER_FLAGS__PER_DRAW_DATA_FROM_GLOBAL_BUFFER) == 0; \
+        bool useCbufferInstanceOffset = cb_inst_offset.z & RI_CBUFFER_FLAGS__INSTANCE_OFFSET_FROM_CBUFFER; \
+        int perDrawOffset = 0; \
+        FILL_PER_DRAW_DATA \
+        uint3 inst_offset2 = inst_offset;\
+        HW_INSTANCE_OFFSET(inst_offset2);\
+        uint vbInd = instNo*inst_offset2.y+inst_offset2.x;\
+        float4 pos_and_scale = per_instance_data[vbInd];\
+        uint paletteId = unpack_palette_id(pos_and_scale.w);\
+        pos_and_scale.w = unpack_scale(pos_and_scale.w);\
+        GET_RIEXTRA_PER_INSTANCE_RENDER_DATA_OFFSET\
+        VB_PERFORM_POS_INSTANCING_BASE
+      ##else
+      #define VB_PERFORM_INSTANCING\
+        uint instNo = uint(instance_id)/INSTANCE_ID_DIVISOR;\
+        uint voxelize_axis = uint(instance_id)%INSTANCE_ID_DIVISOR;\
+        bool useCbufferParams = (cb_inst_offset.z & RI_CBUFFER_FLAGS__PER_DRAW_DATA_FROM_GLOBAL_BUFFER) == 0; \
+        bool useCbufferInstanceOffset = cb_inst_offset.z & RI_CBUFFER_FLAGS__INSTANCE_OFFSET_FROM_CBUFFER; \
+        int perDrawOffset = 0; \
+        FILL_PER_DRAW_DATA \
+        uint3 inst_offset2 = inst_offset;\
+        HW_INSTANCE_OFFSET(inst_offset2);\
+        uint vbInd = instNo*inst_offset2.y+inst_offset2.x;\
+        float4 pos_and_scale = per_instance_data[vbInd];\
+        RENDINST_APPLY_CELL_RESCALE(pos_and_scale.xyz);\
+        RENDINST_APPLY_RESCALE(pos_and_scale.w);\
+        uint paletteId = unpack_palette_id(pos_and_scale.w);\
+        pos_and_scale.w = unpack_scale(pos_and_scale.w);\
+        GET_RIEXTRA_PER_INSTANCE_RENDER_DATA_OFFSET\
+        VB_PERFORM_POS_INSTANCING_BASE
+     ##endif
+    ##else
+    #define VB_PERFORM_INSTANCING_BASE\
+      uint instNo = uint(instance_id)/INSTANCE_ID_DIVISOR;\
+      uint voxelize_axis = uint(instance_id)%INSTANCE_ID_DIVISOR;\
+      int perDrawOffset = 0; \
+      bool useCbufferParams = (cb_inst_offset.z & RI_CBUFFER_FLAGS__PER_DRAW_DATA_FROM_GLOBAL_BUFFER) == 0; \
+      bool useCbufferInstanceOffset = cb_inst_offset.z & RI_CBUFFER_FLAGS__INSTANCE_OFFSET_FROM_CBUFFER; \
+      FILL_PER_DRAW_DATA \
+      uint3 inst_offset2 = inst_offset;\
+      HW_INSTANCE_OFFSET(inst_offset2);\
+      uint vbInd = instNo*inst_offset2.y+inst_offset2.x;\
+      float4 tm_line_0 = per_instance_data[vbInd+0];\
+      float4 tm_line_1 = per_instance_data[vbInd+1];\
+      float4 tm_line_2 = per_instance_data[vbInd+2];\
+      float3 worldLocalX = float3(tm_line_0.x, tm_line_1.x, tm_line_2.x);\
+      float3 worldLocalY = float3(tm_line_0.y, tm_line_1.y, tm_line_2.y);\
+      float3 worldLocalZ = float3(tm_line_0.z, tm_line_1.z, tm_line_2.z);\
+      float3 worldLocalPos = float3(tm_line_0.w, tm_line_1.w, tm_line_2.w);\
+      RENDINST_APPLY_RESCALE(worldLocalX);\
+      RENDINST_APPLY_RESCALE(worldLocalY);\
+      RENDINST_APPLY_RESCALE(worldLocalZ);\
+      RENDINST_APPLY_CELL_RESCALE(worldLocalPos);\
+      float3 worldPos = localPos.x * worldLocalX + localPos.y * worldLocalY + localPos.z * worldLocalZ + worldLocalPos;\
+      float3 worldNormal = normalize(localNormal.x * worldLocalX + localNormal.y * worldLocalY + localNormal.z * worldLocalZ);\
+      float3 physBbox = rendinst_bbox.xyz;\
+      uint paletteId = 0;\
+      GET_RIEXTRA_PER_INSTANCE_RENDER_DATA_OFFSET
+
+      #define VB_PERFORM_INSTANCING\
+        VB_PERFORM_INSTANCING_BASE\
+        uint hashVal = 0;\
+        uint is_dynamic = 0;\
+        BRANCH if (inst_offset2.z & RI_CBUFFER_FLAGS__HASH_VAL) {\
+          uint2 hash_dynamicBit = asuint(per_instance_data[vbInd+3].zx);\
+          hashVal = hash_dynamicBit.x;\
+          is_dynamic = !!(hash_dynamicBit.y & (1<<31));\
+        }
+
+    ##endif
+
+    #define INSTANCING_HASH_VAL // in wt using hashVal is optional, turned on by this macro (in dng it's always on)
+  }
+endmacro
+
+texture perlin_noise3d;
+float4 cliff_color_overlay_map_left_top_right_bottom = (-2048, 2048, 2048, -2048);
+
+macro RENDINST_SCENE_COMMON()
+  supports global_frame;
+
+  if (small_sampled_buffers == no)
+  {
+    (vs) {
+      perDrawInstanceData@buf = perDrawInstanceData hlsl {
+        Buffer<float4> perDrawInstanceData@buf;
+      };
+    }
+  } else {
+    (vs) {
+      perDrawInstanceData@buf = perDrawInstanceData hlsl {
+        StructuredBuffer<float4> perDrawInstanceData@buf;
+      };
+    }
+  }
+
+  INIT_OBSTACLES(vs)
+  (vs) {
+    params_validation_debug_color@f4 = params_validation_debug_color;
+    camera_base_offset@f3 = camera_base_offset;
+    globtm@f44 = globtm;
+    lods_shift_dist_mul@f1 = lods_shift_dist_mul;
+    ri_dist_mul_rcp@f1 = ri_dist_mul_rcp;
+    perlin_noise3d@smp3d = perlin_noise3d;
+    impostor_data_buffer@buf = impostor_data_buffer hlsl {
+      Buffer<float4> impostor_data_buffer@buf;
+    };
+    jitteredCamPosToUnjitteredHistoryClip@f44 = jitteredCamPosToUnjitteredHistoryClip;
+
+    if (hardware.dx11 || hardware.dx12)
+    {
+      ri_additional_instance_offsets@buf : register(ri_additional_instance_offsets_data_no)
+      hlsl {
+        ByteAddressBuffer ri_additional_instance_offsets@buf;
+      }
+    }
+  }
+  (ps) {
+    impostor_data_buffer@buf = impostor_data_buffer hlsl {
+      Buffer<float4> impostor_data_buffer@buf;
+    }
+    impostor_depth_proj@f4 = impostor_depth_proj;
+    impostor_depth_slice@tex2d = impostor_depth_slice;
+  }
+  (vs) {
+    ri_per_draw_args@buf = ri_gen_multidraw_perDrawArgsBuffer hlsl {
+      StructuredBuffer<uint2> ri_per_draw_args@buf;
+    }
+  }
+  INIT_ZNZFAR()
+  INIT_RIEXTRA_PER_INSTANCE_RENDER_DATA(vs)
+  INIT_PUDDLE_WITHOUT_SAMPLER(ps, perlin_noise3d_samplerstate)
+  INIT_RAW_RENDERING_FEEDBACK()
+endmacro
+
+macro ENABLE_MULTI_DRAW(use_drawid_vs_only)
+  //Common code
+  if (instancing_type == tm_vb)
+  {
+    hlsl {
+      #define RI_EX_MULTIDRAW 1
+    }
+  }
+  if (hardware.dx12 || hardware.ps4 || hardware.ps5 || (hardware.vulkan && hardware.bindless))
+  {
+    supports __static_multidraw_cbuf;
+
+    hlsl {
+      #define SET_UP_MULTIDRAW 1
+      #define RENDINST_SHADER_MULTIDRAW 1
+      #include <rendInst/packedMultidrawParams.hlsli>
+      #define SET_DRAW_CALL_ID(draw_call_id) DRAW_CALL_ID = draw_call_id;
+    }
+    hlsl(vs) {
+      #if RI_EX_MULTIDRAW
+        #define INST_OFFSET_GETTER ((get_draw_id() >> MATRICES_OFFSET_SHIFT) << 2)
+      #else
+        #define INST_OFFSET_GETTER (ri_per_draw_args[get_draw_id() >> MATRICES_OFFSET_SHIFT].y)
+        #define GET_PER_DRAW_OFFSET (ri_per_draw_args[get_draw_id() >> MATRICES_OFFSET_SHIFT].x)
+      #endif
+      #define GET_MATERIAL_OFFSET (get_draw_id() & MATERIAL_OFFSET_MASK)
+    }
+  }
+
+  if (hardware.dx12)
+  {
+    supports __draw_id;
+    hlsl(vs) {
+      #define INIT_MULTIDRAW(vsoutput)
+    }
+    hlsl(ps) {
+      #define INIT_MULTIDRAW(vsoutput)
+      #define GET_MATERIAL_OFFSET(psinput) (get_draw_id() & MATERIAL_OFFSET_MASK)
+    }
+  }
+
+  if (hardware.vulkan && hardware.bindless)
+  {
+    hlsl {
+      #define DRAW_ID_USES_INSTANCE_OFFSET_ID 1
+      #define VSOUT_DRAW_ID nointerpolation uint drawId : TEXCOORD14;
+    }
+
+    hlsl(vs) {
+##if use_drawid_vs_only
+      #define INIT_PS_INPUT(vsoutput)
+##else
+      #define INIT_PS_INPUT(vsoutput) vsoutput.drawId = instance_offset_id
+##endif
+
+      #define INIT_MULTIDRAW(vsoutput)\
+        instance_id -= instance_offset_id;\
+        g_instance_offset_id = instance_offset_id;\
+        INIT_PS_INPUT(vsoutput)
+
+      // the draw_id value passed through a global static variable, since ShaderCompiler's spirv backend
+      // doesn't let to define a macro with brackets, but without parameters
+      static uint g_instance_offset_id = 0;
+      uint get_draw_id() { return g_instance_offset_id; }
+    }
+
+    hlsl(ps) {
+      #define INIT_MULTIDRAW(vsoutput)
+      #define GET_MATERIAL_OFFSET(psinput) (psinput.drawId & MATERIAL_OFFSET_MASK)
+    }
+  }
+  else if (hardware.ps4 || hardware.ps5)
+  {
+    USE_INDIRECT_DRAW()
+
+    hlsl {
+      #define DRAW_ID_USES_INSTANCE_OFFSET_ID 1
+      #define VSOUT_DRAW_ID nointerpolation uint drawId : TEXCOORD15;
+    }
+
+    hlsl(vs) {
+##if use_drawid_vs_only
+      #define INIT_PS_INPUT(vsoutput)
+##else
+      #define INIT_PS_INPUT(vsoutput)  vsoutput.drawId = instance_offset_id
+##endif
+
+      #define INIT_MULTIDRAW(vsoutput)\
+        instance_id -= instance_offset_id;\
+        g_instance_offset_id = WaveReadFirstLane(instance_offset_id);\
+        INIT_PS_INPUT(vsoutput)
+
+      // Copy pasted this hack from Vulkan, it allows for get_draw_id to be called anywhere
+      static uint g_instance_offset_id = 0;
+      uint get_draw_id() { return g_instance_offset_id; }
+    }
+
+    hlsl(ps) {
+      #define INIT_MULTIDRAW(vsoutput)
+      #define GET_MATERIAL_OFFSET(psinput) (WaveReadFirstLane(psinput.drawId) & MATERIAL_OFFSET_MASK)
+    }
+  }
+  else
+  {
+    hlsl {
+      #define VSOUT_DRAW_ID
+    }
+  }
+endmacro

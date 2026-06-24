@@ -1,0 +1,32 @@
+// Copyright (C) Gaijin Games KFT.  All rights reserved.
+
+#include <gamePhys/collision/collisionLib.h>
+#include <gamePhys/collision/rendinstCollision.h>
+#include <gamePhys/collision/collisionInstances.h>
+#include <gamePhys/collision/physLayers.h>
+#include <phys/tuc_physics.h>
+#include <gamePhys/collision/collisionCache.h>
+#include <gamePhys/collision/contactResultWrapper.h>
+#include <gamePhys/collision/cachedCollisionObject.h>
+#include <gamePhys/collision/rendinstCollisionWrapper.h>
+#include <gamePhys/collision/rendinstContactResultWrapper.h>
+#include <gamePhys/phys/rendinstDestr.h>
+#include <gamePhys/phys/dynamicPhysModel.h>
+#include <gameMath/interpolateTabUtils.h>
+#include <memory/tuc_framemem.h>
+#include <math/tuc_TMatrix4.h>
+#include <math/tuc_mathUtils.h>
+
+
+void WrapperRendinstContactResultCB::addSingleResult(contact_data_t &, obj_user_data_t *, obj_user_data_t *) {}
+
+void WrapperRendinstContactResultCB::applyRiGenDamage() const {}
+
+CollisionObject WrapperRendInstCollisionImplCB::processCollisionInstance(const rendinst::CollisionInfo &, CollisionObject &, TMatrix &)
+{
+  return CollisionObject();
+}
+
+void WrapperRendInstCollisionImplCB::addCollisionCheck(const rendinst::CollisionInfo &) {}
+
+void WrapperRendInstCollisionImplCB::addTreeCheck(const rendinst::CollisionInfo &) {}

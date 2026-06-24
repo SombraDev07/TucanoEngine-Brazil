@@ -1,0 +1,298 @@
+// Copyright (C) Gaijin Games KFT.  All rights reserved.
+
+#include "workCyclePriv.h"
+#include <workCycle/tuc_gameSettings.h>
+#include <workCycle/tuc_workCycle.h>
+#include <workCycle/tuc_genGuiMgr.h>
+#include <workCycle/tuc_wcHooks.h>
+#include <osApiWrappers/tuc_wndProcComponent.h>
+#include <osApiWrappers/tuc_wndProcCompMsg.h>
+#include <osApiWrappers/tuc_progGlobals.h>
+#include <osApiWrappers/setProgGlobals.h>
+#include <osApiWrappers/tuc_atomic.h>
+#include <drv/hid/tuc_hiPointing.h>
+#include <startup/tuc_inpDevClsDrv.h>
+#include <startup/tuc_globalSettings.h>
+#include <drv/3d/tuc_driver.h>
+#include "drv/3d/tuc_resetDevice.h"
+#include <util/tuc_globDef.h>
+#include <supp/_platform.h>
+#include <supp/tuc_cpuControl.h>
+#include <debug/tuc_logSys.h>
+#include <util/tuc_watchdog.h>
+
+
+using namespace workcycle_internal;
+
+#if _TARGET_PC_WIN
+void workcycle_internal::set_priority(bool foreground)
+{
+  SetPriorityClass(GetCurrentProcess(),
+    foreground ? (dgs_higher_active_app_priority ? ABOVE_NORMAL_PRIORITY_CLASS : NORMAL_PRIORITY_CLASS) : IDLE_PRIORITY_CLASS);
+}
+#else
+void workcycle_internal::set_priority(bool) {}
+#endif
+
+namespace workcycle_internal
+{
+#if _TARGET_PC_WIN
+namespace windows
+{
+
+static bool is_any_window_active()
+{
+  DWORD windowProcessId;
+  GetWindowThreadProcessId(GetForegroundWindow(), &windowProcessId);
+  return windowProcessId == GetCurrentProcessId();
+}
+
+eastl::pair<bool, intptr_t> main_wnd_proc(void *hwnd, unsigned message, uintptr_t wParam, [[maybe_unused]] intptr_t lParam)
+{
+  static bool shouldquit = false;
+
+  switch (message)
+  {
+    case WM_ACTIVATE:
+    {
+      if (wParam != WA_INACTIVE)
+        ::acquire_all_inpdev();
+
+      int fActive = IsIconic((HWND)hwnd) ? WA_INACTIVE : LOWORD(wParam); // activation flag
+
+      if (fActive == WA_INACTIVE)
+        ::reset_all_inpdev();
+
+      if (!window_initing)
+      {
+        if (!::dgs_app_active && (fActive == WA_ACTIVE || fActive == WA_CLICKACTIVE))
+        {
+          set_priority(true);
+          dgs_app_active = true;
+          if (!is_float_exceptions_enabled())
+            _fpreset();
+        }
+        else if (::dgs_app_active && (fActive == WA_INACTIVE) && !is_any_window_active())
+        {
+          if (interlocked_relaxed_load(enable_idle_priority))
+            set_priority(false);
+          dgs_app_active = false;
+          debug_flush(false);
+        }
+      }
+      break;
+    }
+
+    case WM_ACTIVATEAPP:
+      if (!window_initing)
+      {
+        BOOL n_app_active = IsIconic((HWND)hwnd) ? false : LOWORD(wParam);
+        if (!::dgs_app_active && n_app_active)
+        {
+          set_priority(true);
+          if (::global_cls_drv_pnt && ::global_cls_drv_pnt->isMouseCursorHidden())
+            SetCursor((HCURSOR)win32_empty_mouse_cursor);
+          dgs_app_active = true;
+          if (!is_float_exceptions_enabled())
+            _fpreset();
+        }
+        else if (::dgs_app_active && !n_app_active && !is_any_window_active())
+        {
+          if (interlocked_relaxed_load(enable_idle_priority))
+            set_priority(false);
+          dgs_app_active = false;
+        }
+      }
+      break;
+
+    case WM_SETFOCUS:
+    {
+      ::tucano_reset_spent_work_time();
+      set_priority(true);
+      break;
+    }
+
+    case WM_CLOSE:
+    case WM_TUCANO_CLOSING:
+      if (tucano_gui_manager && !tucano_gui_manager->canCloseNow())
+        return {true, 0};
+      shouldquit = true;
+      d3d::prepare_for_destroy();
+      PostMessageW((HWND)hwnd, WM_TUCANO_CLOSED, wParam, lParam);
+      break;
+
+    case WM_DESTROY:
+    case WM_TUCANO_DESTROY:
+      if (hwnd && hwnd == win32_get_main_wnd())
+      {
+        win32_set_main_wnd(nullptr);
+        d3d::window_destroyed(hwnd);
+        if (shouldquit)
+          quit_game(0);
+      }
+      else
+        d3d::window_destroyed(hwnd);
+      break;
+
+    case WM_SETCURSOR:
+      if (dgs_get_window_mode() != WindowMode::FULLSCREEN_EXCLUSIVE)
+        if (LOWORD(lParam) != HTCLIENT)
+          break;
+      if (::global_cls_drv_pnt)
+      {
+        HCURSOR cursor =
+          ::global_cls_drv_pnt->isMouseCursorHidden() ? (HCURSOR)win32_empty_mouse_cursor : (HCURSOR)win32_current_mouse_cursor;
+        if (is_window_in_thread)
+          PostMessageW((HWND)hwnd, WM_TUCANO_SETCURSOR, 0, (LPARAM)cursor);
+        else
+          SetCursor(cursor);
+      }
+      return {true, TRUE};
+  }
+
+  return {false, 0};
+}
+
+eastl::pair<bool, intptr_t> default_wnd_proc(void *hwnd, unsigned message, uintptr_t wParam, intptr_t lParam)
+{
+  switch (message)
+  {
+    case WM_TUCANO_SETCURSOR:
+    {
+      SetCursor((HCURSOR)lParam);
+      return {true, TRUE};
+    }
+
+    case WM_CLOSE:
+    {
+      if (!is_window_in_thread)
+        break;
+      PostMessageW((HWND)hwnd, WM_TUCANO_CLOSING, wParam, lParam);
+      return {true, 0};
+    }
+
+    case WM_SYSCOMMAND:
+    {
+      long uCmdType = wParam & 0xFFF0;
+      if (uCmdType == SC_KEYMENU || uCmdType == SC_MOUSEMENU)
+        return {true, 0};
+      break;
+    }
+
+    case WM_WINDOWPOSCHANGING:
+      if (::dgs_immovable_window)
+        ((WINDOWPOS *)lParam)->flags |= SWP_NOMOVE;
+      return {true, 0};
+
+    case WM_POWERBROADCAST:
+    {
+      static int prevTmt = -1;
+      if (wParam == PBT_APMSUSPEND)
+      {
+        dgs_last_suspend_at = timeGetTime();
+        debug("Windows suspended @ %ums", dgs_last_suspend_at);
+        prevTmt = (int)watchdog_set_option(WATCHDOG_OPTION_TRIG_THRESHOLD, WATCHDOG_DISABLE);
+      }
+      if (wParam == PBT_APMRESUMEAUTOMATIC) // The system always sends a PBT_APMRESUMEAUTOMATIC message whenever the system resumes.
+      {
+        dgs_last_resume_at = timeGetTime();
+        debug("Windows resumed @ %ums", dgs_last_resume_at);
+        if (prevTmt >= 0) // If suspend code called
+          watchdog_set_option(WATCHDOG_OPTION_TRIG_THRESHOLD, prevTmt);
+      }
+      return {true, TRUE};
+    }
+
+    case WM_ENTERSIZEMOVE:
+    {
+      set_window_resizing_by_mouse(true);
+      return {true, 0};
+    }
+
+    case WM_EXITSIZEMOVE:
+    {
+      set_window_resizing_by_mouse(false);
+      return {true, 0};
+    }
+
+    case WM_SIZE:
+    {
+      notify_window_resized(LOWORD(lParam), HIWORD(lParam));
+      return {true, 0};
+    }
+
+    case WM_GETMINMAXINFO:
+    {
+      MINMAXINFO *minMax = (MINMAXINFO *)lParam;
+      // Hardcoded minimum size for the window. TODO: It can be made configurable someday.
+      minMax->ptMinTrackSize.x = 320;
+      minMax->ptMinTrackSize.y = 180;
+      return {true, 0};
+    }
+  }
+
+  return {false, 0};
+}
+} // namespace windows
+#else
+namespace non_windows
+{
+static intptr_t wnd_proc([[maybe_unused]] void *hwnd, unsigned message, uintptr_t wParam, [[maybe_unused]] intptr_t lParam)
+{
+  switch (message)
+  {
+    case GPCM_Activate:
+    {
+      const int fActive = wParam; // activation flag
+      if (fActive == GPCMP1_Inactivate)
+        ::reset_all_inpdev();
+      else
+        ::acquire_all_inpdev();
+
+      if (!window_initing)
+      {
+        if (!::dgs_app_active && (fActive == GPCMP1_Activate || fActive == GPCMP1_ClickActivate))
+        {
+          set_priority(true);
+          dgs_app_active = true;
+          debug("activate");
+          // if (!is_float_exceptions_enabled())
+          //   _fpreset();
+        }
+        else if (::dgs_app_active && (fActive == GPCMP1_Inactivate))
+        {
+          if (interlocked_relaxed_load(enable_idle_priority))
+            set_priority(false);
+          dgs_app_active = false;
+          debug("activate-");
+          debug_flush(false);
+        }
+      }
+    }
+    break;
+  }
+
+  return 0;
+}
+} // namespace non_windows
+#endif
+
+intptr_t main_window_proc(void *hwnd, unsigned message, uintptr_t wParam, intptr_t lParam)
+{
+  if (intptr_t result; ::perform_wnd_proc_components(hwnd, message, wParam, lParam, result))
+    return result;
+
+#if _TARGET_PC_WIN
+  if (auto [handled, result] = windows::main_wnd_proc(hwnd, message, wParam, lParam); handled)
+    return result;
+
+  if (auto [handled, result] = windows::default_wnd_proc(hwnd, message, wParam, lParam); handled)
+    return result;
+
+  return DefWindowProcW((HWND)hwnd, message, wParam, lParam);
+#else
+  return non_windows::wnd_proc(hwnd, message, wParam, lParam);
+#endif
+}
+
+} // namespace workcycle_internal

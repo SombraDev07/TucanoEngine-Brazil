@@ -1,0 +1,37 @@
+// Copyright (C) Gaijin Games KFT.  All rights reserved.
+
+#include <EASTL/string.h>
+#include <debug/tuc_debug.h>
+#include <util/tuc_console.h>
+#include <daECS/core/entityManager.h>
+#include <daECS/core/entitySystem.h>
+#include <daECS/core/componentTypes.h>
+#include <daECS/core/event.h>
+#include <debug/tuc_hwExcept.h>
+#include "main/hostedServerLauncher.h"
+
+
+ECS_ON_EVENT(EventHostedInternalServerToStart)
+static void event_start_internal_server_es(const EventHostedInternalServerToStart &e)
+{
+  debug("[LIFECYCLE] EventHostedInternalServerToStart ES -> schedule_new_internal_server_with_args");
+  G_STATIC_ASSERT(sizeof(SimpleString) == sizeof(const char *));
+
+  const ecs::List<ecs::string> &cmds = e.get<0>();
+  eastl::vector<SimpleString> cmdsCopy(cmds.size());
+  for (int i = 0; i < cmds.size(); ++i)
+    cmdsCopy[i] = cmds[i].c_str();
+
+  int argc = cmdsCopy.size();
+  char **argv = (char **)cmdsCopy.data();
+  schedule_new_internal_server_with_args(argc, argv);
+  clear_hosted_server_start_pending();
+}
+
+ECS_ON_EVENT(EventHostedInternalServerToStop)
+static void event_stop_internal_server_es(const ecs::Event &)
+{
+  debug("[LIFECYCLE] EventHostedInternalServerToStop ES -> kill_internal_server(wait=false)");
+  clear_hosted_server_start_pending();
+  kill_internal_server(false);
+}

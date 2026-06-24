@@ -1,0 +1,26 @@
+Root                 ?= ../../.. ;
+Location              = prog/engine/imgui ;
+
+TargetType            = lib ;
+Target                = engine/imgui.lib ;
+
+Sources =
+  imguiImpl.cpp
+  imguiRenderer.cpp
+;
+
+if $(Platform) in windows { Sources += imgui_impl_win32.cpp ; }
+else if $(Platform) in macOS { Sources += imgui_impl_osx.mm ; }
+else { Sources += imgui_impl_stub.cpp ; }
+
+AddIncludes =
+  $(Root)/prog/engine/sharedInclude
+;
+
+UseProgLibs =
+  3rdPartyLibs/imgui
+;
+
+include $(Root)/$(Location)/addNetImgui.jam ;
+
+include $(Root)/prog/_jBuild/build.jam ;

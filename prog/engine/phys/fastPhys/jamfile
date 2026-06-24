@@ -1,0 +1,21 @@
+Root    ?= ../../../.. ;
+Location = prog/engine/phys/fastPhys ;
+
+TargetType  = lib ;
+Target      = engine/phys/fastPhys.lib ;
+
+
+Sources =
+  fastPhys.cpp
+  fastPhysDebug.cpp
+  fastPhysRender.cpp
+;
+
+
+if $(tucanoFastPhys_MEASURE_PERF) {
+  local suf = ~pm$(tucanoFastPhys_MEASURE_PERF) ;  if $(tucanoFastPhys_MEASURE_PERF_FRAMES) { suf = $(suf)-$(tucanoFastPhys_MEASURE_PERF_FRAMES) ; }
+  Target = $(Target:S=)$(suf).lib ;
+  CPPopt += -DMEASURE_PERF=$(tucanoFastPhys_MEASURE_PERF) -DMEASURE_PERF_FRAMES=$(tucanoFastPhys_MEASURE_PERF_FRAMES) ;
+}
+
+include $(Root)/prog/_jBuild/build.jam ;

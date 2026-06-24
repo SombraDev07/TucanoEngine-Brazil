@@ -1,0 +1,641 @@
+include "water_3d_geometry.dshl"
+include "alternate_reflections.dshl"
+include "force_ignore_history.dshl"
+include "prev_screen_tc.dshl"
+include "heightmap_common.dshl"
+include "ssr_use.dshl"
+include "ffx_sssr.dshl"
+include "water_3d_overrides.dshl"
+include "underwater_fog.dshl"
+include "camera_in_camera.dshl"
+
+define_macro_if_not_defined GET_ALTERNATE_REFLECTIONS_WATER(code)
+  (code) { SSRParams@f4 = (SSRParams.x, SSRParams.y, ssr_frameNo.z, ssr_frameNo.y) }
+  SKIP_INIT_CLOUDS_SHADOWS()
+  GET_ALTERNATE_REFLECTIONS(code)
+endmacro
+
+int water_ssr_enabled_prev_frame;
+texture prev_frame_tex;
+texture water_planar_reflection_terrain;
+texture water_planar_reflection_terrain_depth;
+
+sampler water_ssr_point_clamp_samplerstate;
+
+macro WATER_SSR()
+  INIT_SAMPLE_DEPTH_TEX(ps)
+  USE_SAMPLE_DEPTH_TEX(ps)
+  GET_ALTERNATE_REFLECTIONS_WATER(ps)
+  USE_BRUNETON_FOG()
+  FFX_RAYMARCH(ps)
+
+  local float4 water_reflection_tex_dimensions = get_dimensions(water_reflection_tex, 0);
+  (ps) {
+    downsampled_close_depth_tex@tex = downsampled_close_depth_tex hlsl { Texture2D<float>downsampled_close_depth_tex@tex; }
+    water_reflection_tex_res_inv@f2 = (1.0 / water_reflection_tex_dimensions.xy);
+    water_ssr_point_clamp_samplerstate@sampler = water_ssr_point_clamp_samplerstate;
+  }
+  if (shader == water_ssr_nv2 && water_planar_reflection_terrain != NULL)
+  {
+    (ps)
+    {
+      water_planar_reflection_terrain@tex2d = water_planar_reflection_terrain;
+      water_planar_reflection_terrain_depth@tex2d = water_planar_reflection_terrain_depth;
+    }
+    hlsl (ps) {
+      #define water_planar_reflection_terrain_depth_samplerstate water_ssr_point_clamp_samplerstate
+      #define water_planar_reflection_terrain_samplerstate water_ssr_point_clamp_samplerstate
+    }
+    INIT_WORLD_HEIGHTMAP_PS()
+    USE_HEIGHTMAP_COMMON_PS()
+    WATER_PLANAR_PS()
+  }
+  (ps)
+  {
+    globtm_psf@f44 = {globtm_psf_0, globtm_psf_1, globtm_psf_2, globtm_psf_3};
+    prev_frame_tex@tex2d = prev_frame_tex;
+    water_quality@f1 = (water_quality);
+  }
+  hlsl(ps) {
+    #define NUM_STEPS 16
+    #define NUM_STEPS_EXP 4
+    #define NUM_STEPS_LIN 64
+    static const float MULTIPLIER = 1.75;
+    static const  float STARTING_STEP_SIZE = 1.0 / pow(MULTIPLIER, NUM_STEPS - 1);
+    #define FIRST_SAMPLE_MIP 2
+    #define SECOND_SAMPLE_MIP 0
+    #define FALLBACK_MIP 1
+    #define prev_frame_tex_samplerstate water_reflection_tex_samplerstate
+
+    #define HIT_INVALID 2
+    #define HIT_SKY 3
+    // all invalid-hit return paths carry zero rgb, w alone identifies them
+    #define IS_HIT_INVALID(result) (result.w >= HIT_INVALID)
+
+    float sample_close_depth_tex( float2 tc, int level)
+    {
+      int2 level_size = int2(lowres_rt_params.xy) >> level;
+      int2 itc = clamp(int2(tc * level_size), 0, level_size - 1);
+      return texelFetch(downsampled_close_depth_tex, itc, level).r;
+    }
+
+    float encode_invalid_hit(float sample_depth)
+    {
+      return sample_depth == 0.0 ? HIT_SKY : HIT_INVALID;
+    }
+
+    float noise(float2 n) {
+      return frac(sin(dot(n, float2(12.9898, 4.1414))) * 43758.5453);
+    }
+
+    float4 rayMarchLow(float3 world_pos, float3 reflect_dir, float4x4 mat)
+    {
+      float4 nearCoord = mul(float4(world_pos, 1), mat);
+      float originZ = nearCoord.z / nearCoord.w;
+      float noiseMul =  1 + (MULTIPLIER - 1) * noise(world_pos.xz);
+      float4 farCoord = mul(float4(world_pos + reflect_dir * zn_zfar.y * noiseMul, 1), mat);
+      BRANCH
+      if (originZ <= farCoord.z / farCoord.w) //Do not raymarch towards camera
+        return float4(0, 0, 0, HIT_INVALID);
+
+      float stepSize = STARTING_STEP_SIZE;
+      float prevStepSize = 0.0;
+      bool hasHit = false;
+      int secondSampleRejectionCount = 0;
+      float sampleZ = originZ;
+      const float noCloseOccluderEPS = 1e-8;
+      originZ -= noCloseOccluderEPS; // on far distances precision loss accures and underwater geomerty is processed as reflection
+
+      LOOP
+      for (int i = 0; i < NUM_STEPS; i++)
+      {
+        float4 tmp = lerp(nearCoord, farCoord, stepSize);
+        tmp /= tmp.w;
+        BRANCH
+        if (any(abs(tmp.xy) > 1))
+          break;
+        tmp.xy = tmp.xy * float2(0.5, -0.5) + float2(0.5, 0.5);
+        float2 tc = tmp.xy;
+        float referenceZ = tmp.z;
+        BRANCH
+        if (secondSampleRejectionCount < 3)
+        {
+          sampleZ = sample_close_depth_tex(tc, FIRST_SAMPLE_MIP);
+          if (sampleZ == 0)
+            sampleZ = -100000;
+          if (referenceZ <= sampleZ)
+          {
+            sampleZ = sample_far_depth_tex(tc, SECOND_SAMPLE_MIP);
+            if (sampleZ == 0)
+              sampleZ = -100000;
+            bool noCloseOccluder = sampleZ < originZ;
+            if (referenceZ <= sampleZ  && noCloseOccluder)
+              hasHit = true;
+            else if (!noCloseOccluder)
+              secondSampleRejectionCount++;
+          }
+        }
+        else
+        {
+          sampleZ = sample_far_depth_tex(tc, FALLBACK_MIP);
+          if (sampleZ == 0)
+              sampleZ = -100000;
+          if (referenceZ <= sampleZ  && sampleZ < originZ)
+            hasHit = true;
+        }
+        if (referenceZ < 0 || hasHit)
+          break;
+        prevStepSize = stepSize;
+        stepSize *= MULTIPLIER;
+      }
+      if (!hasHit)
+        return float4(0, 0, 0, encode_invalid_hit(sampleZ)); //high fade to signify unsuccessful ray march
+
+      float4 rayHit = lerp(nearCoord.zwzw, farCoord.zwzw, float4(stepSize, stepSize, prevStepSize, prevStepSize));
+      float sampleStep = (sampleZ * rayHit.y - rayHit.x) / (sampleZ * (rayHit.y - rayHit.w) - (rayHit.x - rayHit.z));
+      float resultStep = lerp(stepSize, prevStepSize, sampleStep);
+      float4 result = lerp(nearCoord, farCoord, resultStep);
+      result /= result.w;
+      result.xy = result.xy * float2(0.5, -0.5) + float2(0.5, 0.5);
+      result.w = saturate(sqrt(resultStep) * 0.5); //objects zfar away will have a 0.5 fade
+      return result;
+    }
+
+    float4 rayMarchMedium(float3 world_pos, float3 reflect_dir, float4x4 mat)
+    {
+      float4 nearCoord = mul(float4(world_pos, 1), mat);
+      float4 farCoord = mul(float4(world_pos + reflect_dir * zn_zfar.y, 1), mat);
+      BRANCH
+      if (nearCoord.w >= farCoord.w) //Do not raymarch towards camera
+        return float4(0, 0, 0, HIT_INVALID);
+
+      float4 resultFade = nearCoord.zwzw - float4(0, 0, farCoord.zw);
+      nearCoord /= nearCoord.w;
+      farCoord /= farCoord.w;
+
+      float2 clipSign = sign(nearCoord.xy - farCoord.xy);
+      float2 nearDist = nearCoord.xy * clipSign + 1;
+      float2 farDist = farCoord.xy * clipSign + 1;
+      float2 clipDist = nearDist / (nearDist - farDist);
+      float minDist = min(clipDist.x, clipDist.y);
+      farCoord = nearCoord + (farCoord - nearCoord) * minDist;
+
+      int numSteps = int(max(length(farCoord.xy - nearCoord.xy) * NUM_STEPS_LIN, 1));
+      const float MAX_RAY_DIST_NDC = sqrt(8); // (-1, -1) -> (1, 1)
+      numSteps = min(numSteps, MAX_RAY_DIST_NDC * NUM_STEPS_LIN); // Workaround for bug on PS when world_pos is projected off the screen
+
+      float linStepSize = 1.0 / float(numSteps);
+      float stepSize = linStepSize  / pow(MULTIPLIER, NUM_STEPS_EXP - 1);
+      float prevStepSize = 0.0;
+      bool hasHit = false;
+      int secondSampleRejectionCount = 0;
+      float originZ = nearCoord.z;
+      float sampleZ = originZ;
+
+      float noiseMul = 1 - linStepSize * noise(world_pos.xz);
+      farCoord = lerp(nearCoord, farCoord, noiseMul);
+
+      LOOP
+      for (int i = 0; i < NUM_STEPS_EXP + numSteps - 1; i++)
+      {
+        float3 tmp = lerp(nearCoord.xyz, farCoord.xyz, stepSize);
+        tmp.xy = tmp.xy * float2(0.5, -0.5) + float2(0.5, 0.5);
+        float2 tc = tmp.xy;
+        float referenceZ = tmp.z;
+        BRANCH
+        if (secondSampleRejectionCount < 3)
+        {
+          sampleZ = sample_close_depth_tex(tc, FIRST_SAMPLE_MIP);
+          if (sampleZ == 0)
+            sampleZ = -100000;
+          if (referenceZ <= sampleZ)
+          {
+            sampleZ = sample_far_depth_tex(tc, SECOND_SAMPLE_MIP);
+            if (sampleZ == 0)
+              sampleZ = -100000;
+            bool noCloseOccluder = sampleZ < originZ;
+            if (referenceZ <= sampleZ  && noCloseOccluder)
+              hasHit = true;
+            else if (!noCloseOccluder)
+              secondSampleRejectionCount++;
+          }
+        }
+        else
+        {
+          sampleZ = sample_far_depth_tex(tc, FALLBACK_MIP);
+          if (sampleZ == 0)
+              sampleZ = -100000;
+          if (referenceZ <= sampleZ  && sampleZ < originZ)
+            hasHit = true;
+        }
+        if (referenceZ < 0 || hasHit)
+          break;
+        prevStepSize = stepSize;
+        if (i < NUM_STEPS_EXP)
+          stepSize *= MULTIPLIER;
+        else
+          stepSize += linStepSize;
+      }
+      if (!hasHit)
+        return float4(0, 0, 0, encode_invalid_hit(sampleZ)); //high fade to signify unsuccessful ray march
+
+      float2 rayHit = lerp(nearCoord.zz, farCoord.zz, float2(stepSize, prevStepSize));
+      float sampleStep = (sampleZ - rayHit.x) / (rayHit.y - rayHit.x);
+      float resultStep = lerp(stepSize, prevStepSize, sampleStep);
+      float4 result = lerp(nearCoord, farCoord, resultStep);
+      result.xy = result.xy * float2(0.5, -0.5) + float2(0.5, 0.5);
+      resultStep = (sampleZ * resultFade.y - resultFade.x) / (sampleZ * resultFade.w - resultFade.z);
+      result.w = saturate(sqrt(resultStep) * 0.5); //objects zfar away will have a 0.5 fade
+      return result;
+    }
+
+    float4 rayMarchHigh(float3 world_pos, float3 reflect_dir, float4x4 mat, out float4 backSurfaceBeginPos, out float3 backSurfaceEndPos)
+    {
+      float4 nearCoord = mul(float4(world_pos, 1), mat);
+      float4 farCoord = mul(float4(world_pos + reflect_dir, 1), mat);
+      nearCoord /= nearCoord.w;
+      farCoord /= farCoord.w;
+
+      nearCoord.xy = nearCoord.xy * float2(0.5, -0.5) + 0.5;
+      farCoord.xy = farCoord.xy * float2(0.5, -0.5) + 0.5;
+
+      float3 origin = nearCoord.xyz;
+      float3 direction = farCoord.xyz - nearCoord.xyz;
+      float2 screen_size = lowres_rt_params.xy;
+      int most_detailed_mip = 0;
+      uint max_traversal_intersections = 128;
+
+      FFX_RaymarchResult result = FFX_Raymarch(origin, direction, true, screen_size, most_detailed_mip, max_traversal_intersections);
+      backSurfaceBeginPos = result.backSurfaceBeginUVZw;
+      backSurfaceEndPos = result.backSurfaceEndUVZ;
+      if (result.hitUVZw.w < 1)
+        return float4(0, 0, 0, all(abs(result.hitUVZw.xy - 0.5) < 0.5) ?
+                               encode_invalid_hit(result.hitUVZw.z) :
+                               HIT_INVALID ); //high fade to signify unsuccessful ray march
+      return float4(result.hitUVZw.rgb, 0);
+    }
+
+    float4 rayMarch(float3 world_pos, float3 reflect_dir, float4x4 mat, out float4 backSurfaceBeginPos, out float3 backSurfaceEndPos)
+    {
+      float4 result = float4(0, 0, 0, HIT_INVALID);
+      BRANCH
+      if (water_quality == water_quality_low)
+        result = rayMarchLow(world_pos, reflect_dir, mat);
+      else if (water_quality == water_quality_medium)
+        result = rayMarchMedium(world_pos, reflect_dir, mat);
+      else
+        result = rayMarchHigh(world_pos, reflect_dir, mat, backSurfaceBeginPos, backSurfaceEndPos);
+
+      // rayMarchHigh doesn't rely on sample interpolating, so it looks good without the need for discarding
+      BRANCH
+      if (water_quality == water_quality_high || IS_HIT_INVALID(result))
+        return result;
+
+      float3 viewDir = getViewVecOptimized(result.xy);
+      float rawDepth = sample_close_depth_tex(result.xy, 0);
+      float3 reflectionPos = world_view_pos + viewDir * linearize_z(rawDepth, zn_zfar.zw);
+      //Check if camera is on the same side of water as reflection sample, with 1m tolerance
+      const float OFFSET = -sign(world_view_pos.y - water_level);
+      FLATTEN
+      if ((reflectionPos.y < water_level+OFFSET) == (world_view_pos.y < water_level))
+        return result;
+      else
+        return float4(0, 0, 0, HIT_INVALID);
+    }
+
+    half3 sample_vignetted_color(float2 hit_uv)
+    {
+      hit_uv = saturate(hit_uv);
+      half3 result = tex2Dlod(prev_frame_tex, float4(hit_uv, 0,1)).rgb;
+      return result;
+    }
+
+    void applyFogToReflection(float3 view, float dist, inout float3 color)
+    {
+      half3 add,loss;
+      get_bruneton_fog(view, dist, loss, add);
+      add = pack_hdr(add);
+      color = color*loss + add;
+    }
+
+    void applyBackSurfaceColorFix(inout float4 color, float4 screenPos, float3 from, float3 to)
+    {
+      #define SAMPLE_BATCH_SIZE 4
+
+      float4 backSurfaceColor = 0;
+      int MaxIteration = 8;
+
+      float linear_screen_z = linearize_z(screenPos.z, zn_zfar.zw);
+      to.z = linearize_z(to.z, zn_zfar.zw);
+      from.z = linearize_z(from.z, zn_zfar.zw);
+
+      float3 rayStep = (to.xyz - from) / (MaxIteration + 1);
+      float weight = 1e-5f;
+
+      UNROLL
+      for (uint i = 0; i < MaxIteration; i += SAMPLE_BATCH_SIZE)
+      {
+        float3 UVZ[SAMPLE_BATCH_SIZE];
+        float4 sampleDepth;
+        float4 sampleWeight;
+        uint j;
+
+        UNROLL
+        for (j = 0; j < SAMPLE_BATCH_SIZE; j++)
+          UVZ[j] = from + float(i + j) * rayStep;
+
+        UNROLL
+        for (j = 0; j < SAMPLE_BATCH_SIZE; j++)
+          sampleDepth[j] = linearize_z(sample_close_depth_tex(UVZ[j].xy, 0), zn_zfar.zw);
+
+        UNROLL
+        for (j = 0; j < SAMPLE_BATCH_SIZE; j++)
+        {
+          sampleWeight[j] = (sampleDepth[j] < UVZ[j].z); // Sample above ray
+          sampleWeight[j] *= (linear_screen_z < sampleDepth[j]);
+          sampleWeight[j] *= (from.z*2 <= sampleDepth[j] + UVZ[j].z); // Sample should be farther than origin
+          //sampleWeight[j] *= (from.z - float(i + j) * rayStep  < sampleDepth[j]);  // Sample should be farther than origin
+
+           // Disable back surface ssr from object really close to camera.
+          /*float linearSampleDepth = linearize_z(sampleDepth[j], zn_zfar.zw);
+          sampleWeight[j] *= smoothstep(1.0f, 15.0f, linearSampleDepth);*/
+        }
+
+        UNROLL
+        for (j = 0; j < SAMPLE_BATCH_SIZE; j++)
+          backSurfaceColor += float4(sample_vignetted_color(UVZ[j].xy).rgb * sampleWeight[j], sampleWeight[j]);
+
+        #if SAMPLE_BATCH_SIZE == 4
+          weight += dot(sampleWeight, 1);
+        #else
+          UNROLL
+          for (j = 0; j < SAMPLE_BATCH_SIZE; j++)
+            weight += sampleWeight[j]
+        #endif
+      }
+
+      color = float4(backSurfaceColor.rgb / weight, backSurfaceColor.a / MaxIteration);
+    }
+
+    float4 water_ssr(PsInput input, float4 screenPos, float2 screenTc, float3 worldPos, float3 worldNormal, float3 pointToEye, float3 reflectSampleDir)
+    {
+      float4 objectReflection = 0;
+
+      // Getting planar reflection
+      float4 backSurfaceBeginPos = 0;
+      float3 backSurfaceEndPos = 0;
+      float4 hit_uv_z_fade = rayMarch(worldPos, reflectSampleDir, globtm_psf, backSurfaceBeginPos, backSurfaceEndPos);
+
+      BRANCH
+      if (camera_has_sub_view())
+      {
+        if (is_wrong_camera_view_area_postfx(hit_uv_z_fade.xy))
+          hit_uv_z_fade.zw = 0;
+      }
+
+      bool isHitValid = !IS_HIT_INVALID(hit_uv_z_fade);
+      bool isSkyHit = (hit_uv_z_fade.w == HIT_SKY);
+      bool usePlanarReflections = is_main_camera_view_postfx();
+
+      BRANCH
+      if( isHitValid && all(abs(hit_uv_z_fade.xy - 0.5) < 0.5))
+      {
+        objectReflection.rgb = sample_vignetted_color(hit_uv_z_fade.xy);
+        objectReflection.a = 1-hit_uv_z_fade.w;
+      }
+      else if (usePlanarReflections)
+      {
+        ##if shader == water_ssr_nv2 && water_planar_reflection_terrain != NULL
+          float h = decode_height(getHeightLowLod(calcTcLow(worldPos.xz), 0));
+          bool isAtWaterLevel = abs(input.worldPosUndisplaced.y - water_level) < 0.01;
+          if (isAtWaterLevel && (!isInsideHeightmap(worldPos.xz) || worldPos.y > h))
+          {
+            float2 reflectionTC = reflectionToPlanarTC(worldPos, reflectSampleDir);
+
+            float planarDepth = tex2Dlod(water_planar_reflection_terrain_depth, float4(reflectionTC, 0, 0)).r;
+            if (planarDepth > 0)
+            {
+              float3 planarColor = tex2Dlod(water_planar_reflection_terrain, float4(reflectionTC, 0, 0)).rgb;
+              float w = linearize_z(planarDepth, zn_zfar.zw); // assuming reflection has the same z range as the main view
+              float fade = w / zn_zfar.y;
+              objectReflection = float4(planarColor, 1-fade);
+            }
+            else // use padding on the edges of non-zero reflections to avoid upscaling artefacts in later stages
+            {
+              float3 maxColor = 0;
+              UNROLL for (int y = -1; y <= 1; ++y)
+                UNROLL for (int x = -1; x <= 1; ++x)
+                {
+                  if (x == 0 && y == 0) // center has zero color and depth
+                    continue;
+                  float2 tc = reflectionTC + float2(x, y) * water_reflection_tex_res_inv.xy;
+                  float3 planarColor = tex2Dlod(water_planar_reflection_terrain, float4(tc, 0, 0)).rgb;
+                  // technically, the color with the closest depth should be used, but this is a good approximation (color is 0 if depth is 0)
+                  maxColor = max(maxColor, planarColor);
+                }
+              FLATTEN if (any(maxColor > 0))
+                objectReflection = float4(maxColor, 0);
+            }
+          }
+        ##endif
+      }
+      BRANCH
+      if (water_quality == water_quality_high && !isSkyHit && !isHitValid && objectReflection.a == 0)
+      {
+        float3 cameraToPoint = -pointToEye;
+        float rayHitDist = 0;
+        get_alternate_reflections(objectReflection, rayHitDist, screenPos.xy, reflectSampleDir, cameraToPoint, worldNormal, false, false);
+        if (objectReflection.a > 0)
+        {
+          float3 cameraToReflection = (rayHitDist*reflectSampleDir + cameraToPoint);
+          float cameraToReflectionLen = length(cameraToReflection);
+          applyFogToReflection(cameraToReflection*rcp(max(1e-6,cameraToReflectionLen)), cameraToReflectionLen, objectReflection.rgb);
+        }
+      }
+      BRANCH
+      if (water_quality == water_quality_high && backSurfaceBeginPos.w > 0 && !isSkyHit && !isHitValid && objectReflection.a == 0)
+          applyBackSurfaceColorFix(objectReflection, screenPos, backSurfaceBeginPos.xyz, backSurfaceEndPos);
+
+      return objectReflection;
+    }
+  }
+endmacro
+
+shader water_ssr_nv2, water_ssr_nv2_heightmap
+{
+  INIT_AND_USE_ON_TOP_CAMERA_IN_CAMERA(ps)
+
+  if (hardware.metal && water_tess_factor != water_tess_factor_off)
+  {
+    dont_render;
+  }
+
+  cull_mode = none;
+
+  bool colorPass = false;
+  WATER_3D_COMMON()
+  VIEW_VEC_OPTIMIZED(ps)
+  USE_PREV_TC(ps)
+  // force_ignore_history = force_ignore_history || !water_ssr_enabled_prev_frame
+  (ps){
+    force_ignore_history@f1 = (force_ignore_history + 1.0 - water_ssr_enabled_prev_frame,0,0,0);
+    current_jittered_pos_to_prev_jittered_pos_ofs@f2 = (uv_temporal_jitter.z - uv_temporal_jitter.x, uv_temporal_jitter.w - uv_temporal_jitter.y);
+  }
+
+  INIT_WATER_PROJECTED_EFFECTS(ps)
+  USE_WATER_PROJECTED_EFFECTS(ps)
+
+  WATER_3D_DEFERRED_COMMON()
+  USE_WATER_CASCADES_ROUGHNESS()
+
+  USE_WATER_RAIN_RIPPLES(ps)
+  USE_WATER_NORMALS_PS()
+
+  INIT_HDR(ps)
+  USE_HDR(ps)
+
+  if (water_rt_enabled == no) {WATER_SSR()}
+
+  hlsl(ps) {
+    #include <NRD.hlsli>
+
+    half4 water_reflect_dir(float3 worldNormal, float3 pointToEyeNormalized)
+    {
+      float3 reflectSampleDir = reflect(-pointToEyeNormalized, worldNormal);
+
+      float NdotV = dot(worldNormal, pointToEyeNormalized);
+      float NoV = abs(NdotV)+1e-5;
+      float linearRoughness = sqrt(0.02);
+      half enviBRDF = EnvBRDFApprox( 0.02, linearRoughness, NoV).x;//fixme: optimize for water
+      BRANCH
+      if (enviBRDF<0.01)
+        return 0;
+
+      return half4(reflectSampleDir, 1);
+    }
+
+    ##if water_rt_enabled == no
+    struct WaterOutput
+    {
+      float3 color : SV_Target0;
+      float2 alpha__strength : SV_Target1;
+    };
+    ##else
+    struct WaterOutput
+    {
+      float4 packed_normal_roughness : SV_Target0;
+      float4 alpha_mask_weight__shadowStrength : SV_Target1; // .rg is for relfection, ba is for shadow
+    };
+    ##endif
+
+    float3 calcWaterNormal(PsInput input, ShoreData shoreData, float3 worldPos, float dist)
+    {
+      // Todo check perlin noise influence
+      float perlinSurfGrad = 1;
+      float perlinSpotInfluence = 0;
+
+      half3 worldNormal;
+      ##if has_water_flowmap
+        float crossFade = getWaterFlowmapCrossFade();
+
+        float3 worldPos_a = float3(input.worldPosXZ_ab.x, worldPos.y, input.worldPosXZ_ab.y);
+        float3 worldPos_b = float3(input.worldPosXZ_ab.z, worldPos.y, input.worldPosXZ_ab.w);
+
+        GradientsData surfaceAttributes_a = getWaterGradients(worldPos_a, perlinSurfGrad, float3(1, 1, 1), shoreData, perlinSpotInfluence);
+        GradientsData surfaceAttributes_b = getWaterGradients(worldPos_b, perlinSurfGrad, float3(1, 1, 1), shoreData, perlinSpotInfluence);
+
+        worldNormal = normalize(lerp(surfaceAttributes_a.normal, surfaceAttributes_b.normal, crossFade));
+      ##else
+        worldNormal = getWaterGradients(worldPos, perlinSurfGrad, float3(1, 1, 1), shoreData, perlinSpotInfluence).normal;
+      ##endif
+
+      return worldNormal;
+    }
+
+    WaterOutput water_nv_ps(PsInput input HW_USE_SCREEN_POS INPUT_VFACE)
+    {
+      float4 screenPos = GET_SCREEN_POS(input.screenPos);
+      float3 pointToEye = getPointToEye(screenPos.xy, screenPos.w);
+      float3 worldPos = world_view_pos.xyz-pointToEye;
+      float2 refractionTC = screen_pos_to_lowres_tc(screenPos.xy * 2.f);
+      float distSq = dot(pointToEye, pointToEye);
+      float invDist = rsqrt(distSq);
+      float dist = distSq*invDist;
+      float3 pointToEyeNormalized = pointToEye*invDist;
+      ShoreData shoreData;
+      getShoreAttributes(worldPos, shoreData);
+
+      float3 worldNormal = calcWaterNormal(input, shoreData, worldPos, dist);
+
+      float4 water_projection_pos = mul(float4(input.worldPosUndisplaced, 1), water_effects_proj_tm);
+      float distortion;
+      ##if water_heightmap_pages != NULL
+        float3 geometryNormal = normalize(cross(input.bitangent, input.tangent));
+        half rainRipplesFade = water_rain_ripples_slope_fade(geometryNormal.y);
+      ##else
+        half rainRipplesFade = 1;
+      ##endif
+      worldNormal = get_water_normal(shoreData, worldPos, dist, worldNormal, normalize_wfx_tc(water_projection_pos).xy, rainRipplesFade, distortion);
+
+      ##if water_heightmap_pages != NULL
+        float3x3 tangentSpace = float3x3(input.tangent, geometryNormal, input.bitangent);
+        worldNormal = mul(worldNormal, tangentSpace);
+      ##endif
+
+      worldNormal = MUL_VFACE(worldNormal);
+
+      float3 prevScreen;
+      float2 oldUv = getPrevTc(worldPos, prevScreen); // TODO: this is actually volfog stuff, but it's always enabled in DNG
+      oldUv.xy -= current_jittered_pos_to_prev_jittered_pos_ofs;
+
+      //todo: invalidate pixels which were too far in world space
+      half4 oldAlphaStrength = tex2Dlod(water_reflection_strength_tex, float4(oldUv, 0,0));
+
+      bool discardHistory = force_ignore_history > 0;
+      half newStrength = 0.1;
+      const float2 invalidateScale = float2(10, 20);
+      ##if water_rt_enabled == no
+        half oldStrength = oldAlphaStrength.g;
+        oldStrength = discardHistory ? 0 : oldStrength * pow4(saturate(1-dot(invalidateScale, abs(refractionTC - oldUv))));
+      ##else
+        half oldStrength = oldAlphaStrength.a;
+        oldStrength = discardHistory ? 0 : oldStrength; // Interpolate soft shadow, mirror reflections don't need temporality!
+      ##endif
+
+      float weight = newStrength / (newStrength + oldStrength);
+
+      ##if water_rt_enabled == no
+        float4 newTarget = 0;
+        half4 reflectSampleDir = water_reflect_dir(worldNormal, pointToEyeNormalized);
+        if (reflectSampleDir.w > 0)
+          newTarget = water_ssr(input, screenPos, refractionTC, worldPos, worldNormal, pointToEye, reflectSampleDir.xyz);
+        half3 oldColor = tex2Dlod(water_reflection_tex, float4(oldUv, 0,0)).rgb;
+        half4 oldTarget = half4(oldColor.rgb, oldAlphaStrength.r);
+        half4 result = lerp(oldTarget, newTarget, weight);
+        // Increase alpha slightly to counteract R8 texture rounding down, causing ghosting
+        result.a = result.a*256.0/255.0;
+
+        WaterOutput output;
+        output.color = h3nanofilter(result.rgb);
+        output.alpha__strength = half2(result.a, newStrength + oldStrength);
+        return output; //NaNs catched on PS4
+      ##else
+        bool isAboveWater = true;
+        SET_IF_IS_BACK_FACE(isAboveWater, false);
+        WaterOutput output;
+        output.packed_normal_roughness = NRD_FrontEnd_PackNormalAndRoughness(normalize(worldNormal), get_cascades_roughness(log2(dist)), isAboveWater ? 1 : 2);
+        output.alpha_mask_weight__shadowStrength = half4(0, 1, weight, newStrength + oldStrength);
+        return output;
+      ##endif
+    }
+  }
+
+  if (shader == water_ssr_nv2)
+  {
+    WATER_3D_DEFERRED_SHADERS_COMMON()
+  }
+  else
+  {
+    WATER_3D_HEIGHTMAP_RENDER()
+  }
+}

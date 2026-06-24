@@ -1,0 +1,18 @@
+Root    ?= ../../../.. ;
+Location = prog/gameLibs/devices/stub ;
+
+TargetType  = lib ;
+Target      = gameLibs/devices/stub.lib ;
+
+AddIncludes =
+  $(Root)/prog/engine/tucanoInclude
+  $(Root)/prog/gameLibs/publicInclude
+;
+
+Sources =
+  ../dataExport.cpp
+  jetSeatStub.cpp
+  trackIRStub.cpp
+;
+
+include $(Root)/prog/_jBuild/build.jam ;

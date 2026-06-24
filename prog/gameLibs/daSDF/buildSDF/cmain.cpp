@@ -1,0 +1,9 @@
+// Copyright (C) Gaijin Games KFT.  All rights reserved.
+
+#define __UNLIMITED_BASE_PATH     1
+#define __SUPPRESS_BLK_VALIDATION 1
+#define __DEBUG_FILEPATH          "*"
+#include <startup/tuc_mainCon.inc.cpp>
+
+size_t tucanomem_first_pool_sz = 512 << 20;
+size_t tucanomem_next_pool_sz = 256 << 20;

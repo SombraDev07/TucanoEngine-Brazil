@@ -1,0 +1,689 @@
+include "shader_global.dshl"
+include "gbuffer.dshl"
+include "projectiveDecals/projective_decals_common.dshl"
+include "fake_static_shadow.dshl"
+include "gbuffer_with_mixing.dshl"
+
+interval special_vision : special_vision_off<1, thermal_vision;
+
+texture perlin_noise3d;
+float blood_puddle_depth = 0.03;
+float blood_puddle_reflectance = 0.3 always_referenced;
+float blood_puddle_smoothness = 1.0 always_referenced;
+float blood_puddle_smoothness_edge = 0.9 always_referenced;
+float blood_puddle_landscape_reflectance = 0.21 always_referenced;
+float blood_puddle_landscape_smoothness_edge = 0.4 always_referenced;
+float blood_puddle_center_albedo_darkening = 0.5 always_referenced;
+float4 blood_puddle_high_intensity_color = (0.157, 0.012, 0.000, 1.000) always_referenced;
+float4 blood_puddle_low_intensity_color = (0.086, 0.024, 0.020, 0.960) always_referenced;
+float4 blood_decals_atlas_size = (1, 1, 0, 0);
+float blood_puddle_start_size = 0.2;
+texture blood_puddle_tex;
+texture blood_puddle_flowmap_tex;
+buffer blood_puddles_buf;
+buffer blood_decal_params;
+buffer blood_puddle_matrices;
+
+texture blood_acc_buf0;
+texture blood_acc_normal;
+
+float blood_cooling_sec = 60;
+float blood_max_warm_term = 0.035;
+
+macro BLOOD_PUDDLES_VS()
+  hlsl{
+    struct VsOutput
+    {
+      VS_OUT_POSITION(pos)
+      nointerpolation float4 normal_fadetime : NORMAL;
+      float4 vecToEdge_starttime : TEXCOORD0;
+      nointerpolation float4 patchCenter__inv_size : TEXCOORD1;
+      nointerpolation float4 tang_shrink : TEXCOORD2;
+      nointerpolation uint2 decal_type_and_landscape__frame : TEXCOORD3;
+      nointerpolation float strength : TEXCOORD4;
+    };
+  }
+
+  (vs) {
+    globtm@f44 = globtm;
+    current_time__depth@f2 = (time_phase(0, 0), blood_puddle_depth, 0, 0);
+    puddles_data@buf = blood_puddles_buf hlsl {
+      #include <blood_puddles/public/shaders/blood_puddles.hlsli>
+      StructuredBuffer<PuddleInfo> puddles_data@buf;
+    };
+  }
+
+  PROJECTIVE_DECALS_MATRICES(blood_puddle_matrices, BLOOD_PUDDLES_MAX_MATRICES_COUNT, vs)
+  PROJECTIVE_DECALS_VS_COMMON()
+
+  hlsl(vs) {
+    float3 extract_normal(uint2 params)
+    {
+      return float3(f16tof32(params.x >> 16), f16tof32(params.x), f16tof32(params.y >> 16));
+    }
+
+    float extract_fadetime(uint value)
+    {
+      return (value & ((1U<<16)-1)) * FADE_TIME_TICK;
+    }
+
+    VsOutput blood_puddles_vs(uint vertex_id : SV_VertexID, uint puddle_id : SV_InstanceID)
+    {
+      float currentTime = current_time__depth.x;
+
+      float3 puddlePos = puddles_data[puddle_id].pos.xyz;
+      float3 normal = extract_normal(puddles_data[puddle_id].normal_fadetime);
+      float fadeTime = extract_fadetime(puddles_data[puddle_id].normal_fadetime.y);
+      uint frameNo = (puddles_data[puddle_id].matrix_frame_incident_type & 0xFFFF) >> (BITS_FOR_TYPE + BITS_FOR_INCIDENT_ANGLE);
+      uint type = puddles_data[puddle_id].matrix_frame_incident_type & ((1U << BITS_FOR_TYPE) - 1);
+      float incidentAngleRatio = (float)(((puddles_data[puddle_id].matrix_frame_incident_type >> BITS_FOR_TYPE) & ((1U << BITS_FOR_INCIDENT_ANGLE) - 1)) + 1) / (1U << BITS_FOR_INCIDENT_ANGLE);
+      float rotate = f16tof32(puddles_data[puddle_id].rotate_size >> 16);
+      float size = f16tof32(puddles_data[puddle_id].rotate_size) * 0.5;
+      float linearTime = currentTime - f16tof32(puddles_data[puddle_id].starttime__strength >> 8);
+      float3 top = abs(normal.y) > 0.1 ? float3(sin(rotate), 0, cos(rotate)) : float3(0, cos(rotate), sin(rotate));
+      float3 right = normalize(cross(normal, top));
+      float strength = float(puddles_data[puddle_id].starttime__strength & 0xFF) / 255.0;
+
+      uint matrixId = (puddles_data[puddle_id].matrix_frame_incident_type >> 16) & MATRIX_MASK;
+      bool isLandscape = (puddles_data[puddle_id].matrix_frame_incident_type & (1u << LANDSCAPE_SHIFT)) != 0;
+      VsOutput output;
+
+      float width = current_time__depth.y + 0.4;
+      ProjectiveDecalData decal;
+      decal.pos_size = float4(puddlePos, size);
+      decal.normal_width = float4(normal, width);
+      decal.tang_bias = float4(right, 0.8);
+      decal.matrixId = matrixId;
+      float3 worldRight, worldNormal, worldPos, worldDecalPos;
+      calc_world_values(decal, vertex_id, incidentAngleRatio, //input
+                        worldRight, worldNormal, worldPos, worldDecalPos); //output
+
+      uint packedTypeAndLandscape = type << 1 | (isLandscape ? 1 : 0);
+      output.tang_shrink.xyz = worldRight;
+      output.tang_shrink.w = 1.0 / incidentAngleRatio;
+      output.pos = mulPointTm(worldPos, globtm);
+      output.normal_fadetime.xyz = worldNormal;
+      output.normal_fadetime.w = fadeTime > 1e-5 ? 1 - saturate((currentTime - fadeTime) / SECONDS_TO_FADE) : 1;
+      output.vecToEdge_starttime.xyz = worldPos - worldDecalPos.xyz;
+      output.vecToEdge_starttime.w = linearTime;
+      output.patchCenter__inv_size.xyz = worldDecalPos;
+      output.patchCenter__inv_size.w = 1.0 / size;
+      output.decal_type_and_landscape__frame = uint2(packedTypeAndLandscape, frameNo);
+      output.strength = strength;
+      return output;
+    }
+  }
+endmacro
+
+macro INIT_PER_GROUP_PARAMS(code)
+  (code) {
+    decal_per_group_params@cbuf = blood_decal_params hlsl {
+      struct DecalGroup
+      {
+        #define BLOOD_DECAL_GROUP_DECL(name, _blk_name, id) static const uint name = id;
+        #include <blood_puddles/public/shaders/decal_group_enum_decl.hlsli>
+        #undef BLOOD_DECAL_GROUP_DECL
+      };
+
+      #include "per_group_params.hlsli"
+
+      cbuffer decal_per_group_params@cbuf
+      {
+        PerGroupParams perGroupParams[DecalGroup::BLOOD_DECAL_GROUPS_COUNT];
+      }
+    };
+  }
+endmacro
+
+macro BLOOD_PUDDLES_COMMON_PS()
+  PROJECTIVE_DECALS_PS_COMMON()
+  INIT_GLOBAL_LINEAR_WRAP_SAMPLER(ps)
+
+  (ps) {
+    atlas_size@f2 = (blood_decals_atlas_size);
+    blood_puddle_start_size@f1 = (blood_puddle_start_size);
+    perlin_noise3d@smp3d = perlin_noise3d;
+    blood_puddle_tex@tex2d = blood_puddle_tex;
+    blood_puddle_flowmap_tex@smp2d = blood_puddle_flowmap_tex;
+    blood_cooling_sec@f1 = blood_cooling_sec;
+  }
+
+  hlsl(ps){
+    #define blood_puddle_tex_samplerstate global_linear_wrap_sampler
+    #include <psh_tangent.hlsl>
+    #include <normaldetail.hlsl>
+
+    float easeFunc(float x)
+    {
+      return (1 - pow3(1.0 - x));
+    }
+
+    bool areDepthBasedDiffValid(uint2 tc)
+    {
+      uint2 gradCellBase = tc & 0xFFFFFFFE;
+
+      float depthBase = loadGbufferDepth(tc);
+      float depthDiffMax = 0;
+
+      UNROLL
+      for (uint i = 0; i < 2; i++)
+        for(uint j = 0; j < 2; j++)
+          depthDiffMax = max(depthDiffMax, abs(depthBase - loadGbufferDepth(gradCellBase + uint2(i, j))));
+
+      const float depthDiffThreshold = 0.0005;
+      return depthDiffMax < depthDiffThreshold;
+    }
+
+    float4 get_blood_params(float2 decal_tc)
+    {
+      float4 bloodParams;
+      //atlas: [Nx, intensity, Ny]
+      float flow = tex2Dlod(blood_puddle_flowmap_tex, float4(decal_tc.xy, 0, 0)).r;
+      float3 atlas = tex2Dlod(blood_puddle_tex, float4(decal_tc.xy, 0, 0)).rgb;
+      bloodParams = float4(flow, atlas.xyz);
+      return bloodParams;
+    }
+
+    float get_flowmap_cutting_offset()
+    {
+      return 0.05;
+    }
+
+    void unpack_blood(VsOutput input, float4 screen,
+      out float3 normal, out float intensity, out float alpha,
+      out float flow_value, out float edge_closeness, out uint decal_type__is_landscape,
+      out uint decal_type, out bool is_landscape)
+    {
+      uint2 atlasSize = atlas_size;
+
+      decal_type__is_landscape = input.decal_type_and_landscape__frame.x;
+      decal_type = decal_type__is_landscape >> 1;
+      is_landscape = (decal_type__is_landscape & 0x1) == 1;
+
+      bool isPuddle = decal_type == DecalGroup::BLOOD_DECAL_GROUP_PUDDLE;
+      uint frameNo = input.decal_type_and_landscape__frame.y;
+      float3 worldNormal = normalize(input.normal_fadetime.xyz);
+      float3 flow = normalize(normal * float3(1, 0.01, 1));
+      float3 vecToEdge = normalize(input.vecToEdge_starttime.xyz);
+      float linearTime = input.vecToEdge_starttime.w;
+      float sizeTime = easeFunc(saturate(linearTime * perGroupParams[decal_type].invLifetime + blood_puddle_start_size));
+      float strength = input.strength;
+      bool mirror = frameNo & 1;
+      frameNo >>= 1;
+
+      const float3 eyeToPoint = get_decal_eye_to_point(screen);
+      const float3 pointToEye = -eyeToPoint;
+      const float3 worldPos = world_view_pos + eyeToPoint;
+      float3 decalTC = get_decal_tex_coord_from_world_pos(worldPos, input.patchCenter__inv_size.xyz, worldNormal, input.tang_shrink.xyz);
+
+      // This check is for a 1 pixel wide discarded outline along the cockpit
+      // due to incorrect ddx and ddy eyeToPoint as depth difference causes
+      // incorrect estimated surfaceNormals
+      bool isNormalAngleInvalid = false;
+      BRANCH
+      if (areDepthBasedDiffValid(uint2(screen.xy)))
+      {
+        const float3 surfaceNormal = normalize(cross(normalize(ddx(pointToEye)), normalize(ddy(pointToEye))));
+        const float angularBorderBetweenDecalAndSurfaceNormals = is_landscape ? 0.4 : 0.2;
+        isNormalAngleInvalid = dot(surfaceNormal, worldNormal) < angularBorderBetweenDecalAndSurfaceNormals;
+      }
+
+      if (isNormalAngleInvalid || abs(decalTC.z) >= 1.0)
+        discard;
+
+      const float heightBorderBetweenDecalAndSurface = is_landscape ? 0.05 : 0.15;
+      const float edgeClosenessHeightBase = is_landscape ? -decalTC.z*0.7 : decalTC.z*0.5;
+      float edgeClosenessHeightScale = 1.0 - saturate(edgeClosenessHeightBase / heightBorderBetweenDecalAndSurface);
+      float alphaHeightScale = is_landscape ? 1.0 : edgeClosenessHeightScale * edgeClosenessHeightScale;
+
+      decalTC.x *= input.tang_shrink.w;
+      decalTC *= input.patchCenter__inv_size.w;
+      decalTC.xy = 0.5f*(decalTC.xy + 1.0f);
+      decalTC.xy = saturate(decalTC.xy);
+      if (mirror)
+        decalTC.x = 1 - decalTC.x;
+
+      float2 frameSize = 1.0 / atlas_size;
+      decalTC.xy *= frameSize;
+
+      uint atlas_y = uint(frameNo / atlasSize.x);
+      decalTC.xy += float2(frameNo - atlas_y*atlasSize.x, atlas_y) * frameSize;
+
+      float4 bloodParams = get_blood_params(decalTC.xy);
+      float maxStrengthFlowInfluence = 0.6;
+      flow_value = saturate(bloodParams.r + (strength - 1)*maxStrengthFlowInfluence);
+      float timeThreshold = (1 - sizeTime);
+
+      float cuttingOffset = get_flowmap_cutting_offset();
+      if (timeThreshold >= flow_value - cuttingOffset)
+        discard;
+      float zeroStrengthAlpha = 0.6; // looks too transparent below this
+      alpha = alphaHeightScale * input.normal_fadetime.w * lerp(1, zeroStrengthAlpha, pow2(1-strength));
+      clip_alpha(alpha);
+
+      BRANCH
+      if (is_landscape && isPuddle)
+        normal = worldNormal;
+      else
+      {
+        half3 normalMap = unpack_ag_normal(bloodParams);
+        normal = perturb_normal_precise(normalMap, worldNormal, pointToEye, decalTC.xy);
+      }
+
+      intensity = bloodParams.b;
+
+      float edgeWidthScale = float(perGroupParams[decal_type].bloodNormalDominanceTerm_edgeWidthScale >> 8)/255.0;
+      float edgeClosenessScale = lerp(16.0, 1.0, edgeWidthScale);
+      edge_closeness = 1.0 - saturate((flow_value - timeThreshold - cuttingOffset) * edgeClosenessScale) * edgeClosenessHeightScale;
+
+      ##if special_vision == thermal_vision
+        float coolingTerm = 1.0 - saturate(linearTime / blood_cooling_sec);
+        const float valueToAvoidDiscard = 0.01;
+        alpha = max(valueToAvoidDiscard, coolingTerm);
+        normal = worldNormal;
+      ##endif
+    }
+ }
+endmacro
+
+macro BLOOD_PUDDLES_RESOLVE_COMMON_PS()
+  (ps) {
+    blood_puddle_high_intensity_color@f4 = (blood_puddle_high_intensity_color);
+    blood_puddle_low_intensity_color@f4 = (blood_puddle_low_intensity_color);
+    blood_puddle_reflectance@f1 = (blood_puddle_reflectance);
+    blood_puddle_smoothness@f1 = (blood_puddle_smoothness);
+    blood_puddle_smoothness_edge@f1 = (blood_puddle_smoothness_edge)
+
+    blood_puddle_landscape_reflectance@f1 = (blood_puddle_landscape_reflectance);
+    blood_puddle_landscape_smoothness_edge@f1 = (blood_puddle_landscape_smoothness_edge);
+    blood_puddle_center_albedo_darkening@f1 = (blood_puddle_center_albedo_darkening);
+
+    blood_max_warm_term@f1 = blood_max_warm_term;
+  }
+
+  hlsl(ps) {
+    GBUFFER_OUTPUT apply_blood_puddle_resolve_ps(uint decal_type, bool is_landscape,
+      float thickness, float edgeCloseness, float3 normal, float alpha, float2 screen_pos)
+    {
+  ##if special_vision == thermal_vision
+      #if FILTER_DYNAMIC
+        filterDynamic(screen_pos);
+      #endif
+
+      float invCoolingTerm = alpha;
+
+      UnpackedGbuffer output;
+      init_gbuffer(output);
+      init_reflectance(output, 1.0);
+      init_metalness(output, 0.0);
+      init_smoothness(output, 1.0);
+      init_normal(output, normal);
+      init_albedo(output,  blood_max_warm_term * invCoolingTerm);
+      init_material(output, SHADING_SELFILLUM);
+      init_emission(output, MAX_EMISSION);
+      init_emission_color(output, half4(255, 255, 255, 255.0f));
+      GBUFFER_OUTPUT gbuf = encode_gbuffer(output, 0, screen_pos);
+      return gbuf;
+  ##else
+      float reflectance;
+      float smoothness;
+      float bloodNormalBlend;
+      float3 diffuse;
+
+      diffuse = lerp(blood_puddle_low_intensity_color.xyz,
+                     blood_puddle_high_intensity_color.xyz,
+                     1.0 - thickness);
+
+      BRANCH
+      if (is_landscape)
+      {
+        reflectance = blood_puddle_landscape_reflectance;
+        smoothness = lerp(blood_puddle_smoothness, blood_puddle_landscape_smoothness_edge, edgeCloseness);
+        bloodNormalBlend = 1.0 - edgeCloseness;
+
+        diffuse *= lerp(blood_puddle_center_albedo_darkening, 1.0, edgeCloseness);
+        alpha *= 1.0 - pow(edgeCloseness, 4.0);
+      }
+      else
+      {
+        reflectance = blood_puddle_reflectance;
+        smoothness = lerp(blood_puddle_smoothness, blood_puddle_smoothness_edge, edgeCloseness);
+
+        float invEdgeCloseness = 1.0 - edgeCloseness;
+        float3 vecToEdge = (ddx(invEdgeCloseness) * (view_vecLT + view_vecLB) + ddy(invEdgeCloseness) * (view_vecLT + view_vecRT)).xyz;
+        if (fwidth(invEdgeCloseness) > 0.5 / 255)
+          normal = lerp(normal, vecToEdge, saturate(edgeCloseness));
+
+        float bloodNormalDominanceTerm = float(perGroupParams[decal_type].bloodNormalDominanceTerm_edgeWidthScale & 0xFF)/255.0;
+        bloodNormalBlend = max(edgeCloseness, bloodNormalDominanceTerm);
+
+        diffuse *= blood_puddle_center_albedo_darkening;
+      }
+
+      diffuse = lerp(1.0.xxx, diffuse, alpha);
+
+      float alpha3 = pow3(alpha);
+      float srcMulDstDominance = lerp(1.0, 0.96, alpha3);
+      float srcDominance = (1.0/srcMulDstDominance - 1.0);
+
+      #if FILTER_DYNAMIC
+        filterDynamic(screen_pos);
+      #endif
+
+      UnpackedGbuffer output;
+      init_gbuffer(output);
+      init_albedo(output,  diffuse * srcMulDstDominance);
+      init_reflectance(output, reflectance);
+      init_metalness(output, 0.0);
+      init_smoothness(output, smoothness);
+      init_normal(output, normal);
+
+      half3 blendingAlpha = half3(srcDominance,  bloodNormalBlend * alpha3, 0.9 * alpha3);
+      GBUFFER_OUTPUT gbuf = encode_gbuffer_alpha3(output, blendingAlpha, 0, screen_pos);
+      return gbuf;
+    ##endif
+    }
+  }
+endmacro
+
+shader blood_puddles_accumulation
+{
+  if (compatibility_mode == compatibility_mode_on)
+  {
+    dont_render;//currently not support
+  }
+  supports global_frame;
+  z_write = false;
+  USE_ATEST_1()
+
+  blend_src[0] = 1; blend_dst[0] = 1;
+  blend_op[0] = min;
+
+  color_write = rg;
+  color_write[0] = rgba;
+
+  BLOOD_PUDDLES_VS()
+
+  USE_GBUFFER_PACK_UNPACK(ps)
+  INIT_PER_GROUP_PARAMS(ps)
+  BLOOD_PUDDLES_COMMON_PS()
+
+  hlsl(ps) {
+
+    struct BloodAccumOutput
+    {
+      float4 intensity_edgeCloseness_decalType_invAlpha : SV_Target0;
+      float2 normal : SV_Target1;
+    };
+
+    BloodAccumOutput blood_acc_ps(VsOutput input HW_USE_SCREEN_POS)
+    {
+      float4 screen = GET_SCREEN_POS(input.pos);
+
+      float3 normal;
+      float intensity, edgeCloseness, alpha, stub;
+      uint uiStub;
+      bool bStub;
+      uint decalType__landscape;
+      unpack_blood(input, screen, normal, intensity, alpha, stub, edgeCloseness, decalType__landscape, uiStub, bStub);
+
+      float packedDecalTypeAndLandscape = ((float)decalType__landscape+0.1)/255.0f;
+
+      BloodAccumOutput o;
+      o.intensity_edgeCloseness_decalType_invAlpha = float4(intensity, edgeCloseness, packedDecalTypeAndLandscape, 1.0-alpha);
+      o.normal = pack_normal_so(normal);
+
+      return o;
+    }
+  }
+  compile("target_vs", "blood_puddles_vs");
+  compile("target_ps", "blood_acc_ps");
+}
+
+shader blood_puddles_resolve
+{
+  if (compatibility_mode == compatibility_mode_on)
+  {
+    dont_render;//currently not support
+  }
+  supports global_frame;
+  USE_ATEST_1()
+
+  if (special_vision == thermal_vision)
+  {
+    blend_src = 1; blend_dst = 0;
+    blend_asrc = 1; blend_adst = 0;
+  }
+  else
+  {
+    blend_src = sa; blend_dst = isa;
+    blend_asrc = 0; blend_adst = 1;
+    blend_src[0] = sa; blend_dst[0] = sc;
+    blend_asrc[0] = 0; blend_adst[0] = 1;
+    color_write = rgb;
+  }
+
+  z_write=false;
+  z_test=false;
+  cull_mode=none;
+
+  USE_POSTFX_VERTEX_POSITIONS()
+  hlsl {
+    struct VsOutput
+    {
+      VS_OUT_POSITION(pos)
+    };
+  }
+
+  hlsl(vs) {
+    VsOutput blood_puddles_resolve_vs(uint vertexId : SV_VertexID)
+    {
+      VsOutput output;
+      float2 inpos = getPostfxVertexPositionById(vertexId);
+
+      output.pos = float4(inpos,0,1);
+      return output;
+    }
+  }
+
+  WRITE_GBUFFER_WITH_MIXING(special_vision == special_vision_off, true, true)
+  DYNAMIC_FILTER_FOR_MIXING(false, true)
+  INIT_PER_GROUP_PARAMS(ps)
+  INIT_VIEW_VEC_STAGE(ps)
+  BLOOD_PUDDLES_RESOLVE_COMMON_PS()
+
+  (ps) {
+    blood_acc_buf0@tex2d = blood_acc_buf0;
+    blood_acc_normal@tex2d = blood_acc_normal;
+  }
+
+
+  hlsl(ps) {
+    GBUFFER_OUTPUT blood_puddles_resolve_ps(VsOutput input HW_USE_SCREEN_POS)
+    {
+      float4 accBuf0 = texelFetch(blood_acc_buf0, input.pos.xy, 0);
+      float invAlpha = accBuf0.a;
+      if (invAlpha == 1.0)
+        discard;
+
+      float edgeCloseness = accBuf0.g;
+      uint decalType__landscape = uint(accBuf0.b * 255.0);
+      uint decalType = decalType__landscape >> 1;
+      bool isLandscape = (decalType__landscape & 0x1) == 1;
+
+      float intensity = accBuf0.r;
+      float thickness = 1.0 - intensity;
+      thickness = clamp(thickness - edgeCloseness, 0.0, 0.93);
+
+      float2 packedNormal = texelFetch(blood_acc_normal, input.pos.xy, 0).rg;
+      float3 normal = unpack_normal_so(packedNormal);
+
+      float alpha = (1.0 - invAlpha);
+
+      return apply_blood_puddle_resolve_ps(decalType, isLandscape, thickness, edgeCloseness,
+       normal, alpha, GET_SCREEN_POS(input.pos).xy);
+    }
+  }
+
+  compile("target_vs", "blood_puddles_resolve_vs");
+  compile("target_ps", "blood_puddles_resolve_ps");
+}
+
+shader blood_puddles_forward
+{
+  if (compatibility_mode == compatibility_mode_on)
+  {
+    dont_render;//currently not support
+  }
+  supports global_frame;
+  z_write = false;
+  USE_ATEST_1()
+
+  if (special_vision == thermal_vision)
+  {
+    blend_src = 1; blend_dst = 0;
+    blend_asrc = 1; blend_adst = 0;
+  }
+  else
+  {
+    blend_src = sa; blend_dst = isa;
+    blend_asrc = 0; blend_adst = 1;
+    blend_src[0] = sa; blend_dst[0] = sc;
+    blend_asrc[0] = 0; blend_adst[0] = 1;
+    color_write = rgb;
+  }
+
+  BLOOD_PUDDLES_VS()
+
+  hlsl(ps) {
+    #define BLEND_GBUFFER 1
+  }
+  WRITE_GBUFFER_WITH_MIXING(special_vision == special_vision_off, true, true)
+  DYNAMIC_FILTER_FOR_MIXING(false, true)
+  INIT_PER_GROUP_PARAMS(ps)
+  BLOOD_PUDDLES_COMMON_PS()
+  BLOOD_PUDDLES_RESOLVE_COMMON_PS()
+
+  hlsl(ps) {
+
+    [earlydepthstencil]
+    GBUFFER_OUTPUT blood_puddles_forward_ps(VsOutput input HW_USE_SCREEN_POS)
+    {
+      float4 screen = GET_SCREEN_POS(input.pos);
+
+      float3 normal;
+      float intensity, edgeCloseness, alpha, stub;
+      uint decalType, uiStub;
+      bool isLandscape;
+      unpack_blood(input, screen, normal, intensity, alpha, stub, edgeCloseness, uiStub, decalType, isLandscape);
+
+      float thickness = min(1.0 - intensity - edgeCloseness, 0.93);
+
+      return apply_blood_puddle_resolve_ps(decalType, isLandscape, thickness,
+        edgeCloseness, normal, alpha, GET_SCREEN_POS(input.pos).xy);
+    }
+  }
+  compile("target_vs", "blood_puddles_vs");
+  compile("target_ps", "blood_puddles_forward_ps");
+}
+
+shader blood_puddles_debug
+{
+  supports global_frame;
+  z_write = false;
+
+  USE_ATEST_1()
+
+  BLOOD_PUDDLES_VS()
+  INIT_PER_GROUP_PARAMS(ps)
+  BLOOD_PUDDLES_COMMON_PS()
+
+  hlsl(ps) {
+
+    float4 blood_puddles_ps(VsOutput input HW_USE_SCREEN_POS) : SV_Target0
+    {
+      float4 screen = GET_SCREEN_POS(input.pos);
+
+      float3 stub3;
+      float stub, edgeCloseness;
+      uint uiStub;
+      bool bStub;
+      unpack_blood(input, screen, stub3, stub, stub, stub, edgeCloseness, stub, uiStub, bStub);
+
+      return float4(edgeCloseness.xxx, 1);
+    }
+  }
+
+  compile("target_vs", "blood_puddles_vs");
+  compile("target_ps", "blood_puddles_ps");
+}
+
+shader blood_puddles_resolve_debug
+{
+  supports global_frame;
+  z_write = false;
+  z_test=false;
+  cull_mode=none;
+
+  USE_POSTFX_VERTEX_POSITIONS()
+  hlsl {
+    struct VsOutput
+    {
+      VS_OUT_POSITION(pos)
+    };
+  }
+
+  hlsl(vs) {
+    VsOutput blood_puddles_resolve_dbg_vs(uint vertexId : SV_VertexID)
+    {
+      VsOutput output;
+      float2 inpos = getPostfxVertexPositionById(vertexId);
+
+      output.pos = float4(inpos,0,1);
+      return output;
+    }
+  }
+
+  (ps) {
+    blood_acc_buf0@tex2d = blood_acc_buf0;
+  }
+
+  hlsl(ps) {
+    float4 blood_puddles_resolve_dbg_ps(VsOutput input HW_USE_SCREEN_POS) : SV_Target0
+    {
+      float4 screen = GET_SCREEN_POS(input.pos);
+      float2 buf = texelFetch(blood_acc_buf0, input.pos.xy, 0).rg;
+
+      float intensity = buf.r;
+      if (intensity == 1.0)
+        discard;
+
+      float edgeCloseness = buf.g;
+
+      return float4(edgeCloseness.xxx, 1);
+    }
+  }
+
+  compile("target_vs", "blood_puddles_resolve_dbg_vs");
+  compile("target_ps", "blood_puddles_resolve_dbg_ps");
+}
+
+shader blood_puddles_bbox_debug
+{
+  supports global_frame;
+  z_write = false;
+
+  BLOOD_PUDDLES_VS()
+
+  hlsl(ps) {
+
+    float4 blood_puddles_ps(VsOutput input HW_USE_SCREEN_POS) : SV_Target0
+    {
+      float4 screen = GET_SCREEN_POS(input.pos);
+      return float4(0.3, 0.5, 1.0, 1.0);
+    }
+  }
+
+  compile("target_vs", "blood_puddles_vs");
+  compile("target_ps", "blood_puddles_ps");
+}

@@ -1,0 +1,82 @@
+.aiLogContainer {
+  display: flex;
+}
+
+.aiLogContainer > div {
+  flex: 1;
+  padding: 2px;
+}
+
+.runningNode {
+  background-color: #FAD02C;
+}
+
+.succededNode {
+  background-color: #b8d6b8;
+}
+
+.failedNode {
+  background-color: rgb(255, 198, 188);
+}
+
+.exitNode {
+  background-color: rgb(172, 172, 172);
+}
+
+.lastRunningNode {
+  font-weight: bolder;
+  text-decoration: underline;
+}
+/* tree overrides */
+.tree-node .tree-content {
+  padding: 0px 0px 0px 3px;
+}
+.tree-node .tree-arrow {
+  height: 24px;
+}
+.tree-content .tree-anchor {
+  padding: 0px;
+}
+
+.templateName {
+  max-width: 320px;
+  word-wrap: break-word;
+}
+
+.jsonLogContainer {
+  margin-top: 20px;
+  border-top: 2px solid #ccc;
+  padding-top: 10px;
+}
+
+.jsonLogEntry {
+  margin-bottom: 10px;
+  border-bottom: 1px solid #ddd;
+  padding-bottom: 5px;
+}
+
+.jsonLogHeader {
+  color: #666;
+  font-weight: bold;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.jsonLogContent {
+  background: white;
+  padding: 5px;
+  margin: 5px 0;
+  overflow-x: auto;
+  max-height: 200px;
+  overflow-y: auto;
+  border: 1px solid #e0e0e0;
+  border-radius: 3px;
+}
+
+.jsonLogEmpty {
+  color: #999;
+  text-align: center;
+  padding: 20px;
+  font-style: italic;
+}

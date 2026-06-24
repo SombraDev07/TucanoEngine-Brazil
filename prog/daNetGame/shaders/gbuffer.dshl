@@ -1,0 +1,733 @@
+include "gbuffer_forward.dshl"
+include "gbuffer_thin.dshl"
+include "gbuffer_packing_inc.dshl"
+
+texture albedo_gbuf;
+texture normal_gbuf;
+texture material_gbuf;
+texture depth_gbuf;
+texture motion_gbuf;
+float4 uv_temporal_jitter = (0,0,0,0);//.xy - current, .zw - prev in uv
+texture bvh_gbuf;
+
+int4 gbuffer_view_size = (1, 1, 0, 0);
+
+hlsl {
+  #include "gbuffer_header_DNG.hlsl"
+}
+
+macro PREPARE_EMISSIVE_COLOR(code, emissive_color_var)
+  local float4 emissive_rgb = (pow(emissive_color_var.r, 2.2), pow(emissive_color_var.g, 2.2), pow(emissive_color_var.b, 2.2), 0);
+  (code) {
+    // normalize by intensity (emissive_color.rgb is assumed to have .V == 1 in HSV)
+    emissive_color_var@f4 = (emissive_rgb.r, emissive_rgb.g, emissive_rgb.b,
+      emissive_color_var.a * max(emissive_rgb.r, max(emissive_rgb.g, emissive_rgb.b)));
+  }
+endmacro
+
+// use it eg. for digital screens or portals
+macro USE_NO_LIGHTING_EMISSIVE_SHADING(code)
+  hlsl(code) {
+    void init_no_lighting_emissive_shading(inout UnpackedGbuffer gbuffer, float3 color, float emission_strength)
+    {
+      // We need a threshold, due to precision limit especially at low values without normal packing
+      static const float EMISSION_SCALE_THRESHOLD = 0.1;
+      // albedo is [0,1] range, but we can store a scaling factor in emission_strength
+      // 1e-8, converted to 1e-4 as EPS by sqrt() floor keeps color/maxColor finite for pure black input
+      float maxColor = max4(color.x, color.y, color.z, packed_gbuf_normals ? 1e-8 : 0.1);
+      FLATTEN
+      if (maxColor < 1)
+        maxColor = sqrt(maxColor); // it gives a much more natural look for scaling, if it's also gamma corrected
+      color /= maxColor;
+      emission_strength *= maxColor;
+
+      init_material(gbuffer, SHADING_NO_LIGHT_EMISSIVE);
+      init_normal(gbuffer, 0); // only emission based shading
+      init_reflectance(gbuffer, 0);
+      init_albedo(gbuffer, color);
+      init_emission(gbuffer, emission_strength);
+      init_emission_color(gbuffer, 1); // using albedo as emission
+    }
+    void init_no_lighting_emissive_shading(inout UnpackedGbuffer gbuffer, float3 color)
+    {
+      float emissiveStrength = 1; // no "extra" emission
+      init_no_lighting_emissive_shading(gbuffer, color, emissiveStrength);
+    }
+  }
+endmacro
+
+macro INIT_PACK_UNPACK_DYNSTCODE(code)
+// Only required if does not support global_consts
+(code) { packed_gbuf_normals@i1 = packed_gbuf_normals; }
+endmacro
+
+macro PACK_UNPACK_GBUFFER_BASE(code)
+hlsl(code) {
+#ifndef PACK_UNPACK_GBUFFER_DEFINED
+#define PACK_UNPACK_GBUFFER_DEFINED 1
+}
+
+USE_GBUFFER_PACK_UNPACK(code)
+
+hlsl(code) {
+  #define NEED_MOTION_VECTOR_UNPACKING 0
+  #include "gbuffer_pack_unpack_DNG.hlsl"
+
+  struct ProcessedGbuffer
+  {
+    half3 albedo;
+    half3 diffuseColor;
+    half3 specularColor;
+    half3 translucencyColor;
+    half ggx_alpha, linearRoughness;
+    float3 normal;
+
+    half metalness;
+    half translucency;//either translucent or metallic
+    half sheen;
+
+    half extracted_albedo_ao;//custom
+    half ao;//custom
+    half shadow;
+    half reflectance;
+    half3 emissionColor;
+    uint material;
+    uint dynamic;
+    uint sss_profile;//&SSS_PROFILE_MASK!. Currently SSS_PROFILE_EYE || 0
+    uint isLandscape;
+    uint isHeroCockpit;
+
+    // Dummy
+    bool isGlass;
+    bool isGrass;
+    bool isFoliage;
+    bool isFacingSun;
+  };
+
+  ProcessedGbuffer processGbuffer(UnpackedGbuffer gbuf)
+  {
+    ProcessedGbuffer gbuffer;
+    gbuffer.material = gbuf.material;
+    gbuffer.normal = gbuf.normal;
+    gbuffer.linearRoughness = linearSmoothnessToLinearRoughness(gbuf.smoothness);
+    gbuffer.ggx_alpha = half(max(1e-4h, gbuffer.linearRoughness*gbuffer.linearRoughness));
+    gbuffer.metalness = gbuf.metalness;
+    gbuffer.translucency = gbuf.sss_profile == SSS_PROFILE_CLOTH ? 0 : gbuf.translucency;
+    gbuffer.emissionColor = gbuf.emission_strength * gbuf.emission_color.rgb * lerp(1, gbuf.albedo, gbuf.emission_color.a);
+    gbuffer.extracted_albedo_ao = decode_albedo_ao(gbuf.albedo);
+    gbuffer.diffuseColor = gbuf.albedo-gbuffer.metalness*gbuf.albedo;//*(1-met)
+    gbuffer.albedo = gbuf.albedo;
+    gbuffer.translucencyColor = isTranslucentProfileValid(gbuf.sss_profile) ? (gbuffer.diffuseColor * gbuffer.translucency) : gbuf.sss_profile == SSS_PROFILE_CLOTH ? SHEEN_SSS_FACTOR : 0;
+    gbuffer.translucencyColor *= gbuffer.material == SHADING_SUBSURFACE ? (gbuf.sss_profile == 0 ? BLOOD_SSS_FACTOR : NEUTRAL_SSS_FACTOR) : LEAVES_SSS_FACTOR;
+    gbuffer.sheen = gbuf.sss_profile == SSS_PROFILE_CLOTH ? gbuf.sheen : 0;
+    gbuffer.shadow = gbuf.shadow;
+    gbuffer.dynamic = gbuf.dynamic;
+    gbuffer.isHeroCockpit = gbuf.isHeroCockpit;
+    gbuffer.specularColor = decodeSpecularColor(gbuf.reflectance, gbuffer.metalness, gbuf.albedo);
+    gbuffer.reflectance = gbuf.reflectance;
+    gbuffer.ao = gbuf.ao;
+    gbuffer.sss_profile = gbuf.sss_profile;
+    gbuffer.isLandscape = gbuf.isLandscape;
+    gbuffer.isGrass = gbuffer.isLandscape && gbuffer.material == SHADING_FOLIAGE;
+    gbuffer.isFoliage = gbuffer.material == SHADING_FOLIAGE;
+    gbuffer.isGlass = gbuffer.isFacingSun = false;
+    return gbuffer;
+  }
+
+  void init_gbuffer(out UnpackedGbuffer result)
+  {
+    #ifndef GBUFFER_IS_HERO_COCKPIT
+      #define GBUFFER_IS_HERO_COCKPIT 0
+    #endif
+    result.albedo = 0;
+    result.normal = 0;
+    result.smoothness = result.metalness = result.translucency = 0;
+    result.emission_color = result.emission_strength = 0;
+    result.dynamic = 0;
+    result.ao = result.shadow = 1;
+    result.material = SHADING_NORMAL;
+    result.reflectance = 0.5h;
+    result.sss_profile = 0;
+    result.isLandscape = 0;
+    result.isHeroCockpit = GBUFFER_IS_HERO_COCKPIT;
+    result.dynamicMask = 0;
+    result.motion = 0;
+    result.reactive = 0;
+    result.sheen = 0;
+    result.isGlass = result.isGrass = result.isFoliage = result.isFacingSun = result.isSnow = false;
+    result.impostorMask = 0;
+  }
+  void init_albedo(inout UnpackedGbuffer result, half3 albedo)
+    {result.albedo.xyz = albedo;}
+  void init_smoothness(inout UnpackedGbuffer result, half smoothness)
+    {result.smoothness = smoothness;}
+
+  void init_normal(inout UnpackedGbuffer result, float3 norm)
+    {result.normal = norm;}
+
+  void init_metalness(inout UnpackedGbuffer result, half metal)
+    {result.metalness = metal;}
+  void init_translucency(inout UnpackedGbuffer result, half translucency)
+    {result.translucency = translucency;}
+  void init_sheen(inout UnpackedGbuffer result, half sheen)
+    {result.sheen = sheen;}
+
+  void init_ao(inout UnpackedGbuffer result, half ao)
+    {result.ao = ao;}
+  void init_shadow(inout UnpackedGbuffer result, half shadow)
+    {result.shadow = shadow;}
+  void init_material(inout UnpackedGbuffer result, uint material)
+    {result.material = material;}
+  void init_dynamic(inout UnpackedGbuffer result, bool dynamic)
+    {result.dynamic = dynamic;}
+  void init_order(inout UnpackedGbuffer result, uint order)
+    {result.dynamicMask = order;}
+  void init_emission(inout UnpackedGbuffer result, float emission_strength)
+    {result.emission_strength = emission_strength;}
+  void init_emission_color(inout UnpackedGbuffer result, half4 emission_color) // emission_color.a is emission_albedo_mult
+    {result.emission_color = emission_color;}
+  void init_reflectance(inout UnpackedGbuffer result, float reflectance)
+    {result.reflectance = half(reflectance);}
+  void init_sss_profile(inout UnpackedGbuffer result, uint sss_profile)
+    {result.sss_profile = sss_profile;}
+  void init_isLandscape(inout UnpackedGbuffer result, uint isLandscape)
+    {result.isLandscape = isLandscape;}
+  void init_motion_vector(inout UnpackedGbuffer result, half3 motion)
+    {result.motion = motion;}
+  void init_reactive(inout UnpackedGbuffer result, half reactive)
+    {result.reactive = reactive;}
+  void init_glass(inout UnpackedGbuffer result)
+    {}
+#endif
+}
+endmacro
+
+macro PACK_UNPACK_GBUFFER()
+  PACK_UNPACK_GBUFFER_BASE(ps)
+endmacro
+
+macro WRITE_GBUFFER_ALBEDO_AO()
+  PACK_UNPACK_GBUFFER()
+  hlsl (ps)
+  {
+    struct GBUFFER_OUTPUT
+    {
+      float4 albedo_ao : SV_Target0;
+    };
+
+    GBUFFER_OUTPUT write_gbuffer(PackedGbuffer gbuf)
+    {
+      GBUFFER_OUTPUT gbufOut;
+      gbufOut.albedo_ao = gbuf.albedo_ao;
+      return gbufOut;
+    }
+
+    GBUFFER_OUTPUT encode_gbuffer(UnpackedGbuffer gbuffer, float3 xyz, float4 screenPos)
+    {
+      return write_gbuffer(pack_gbuffer(gbuffer));
+    }
+  }
+endmacro
+
+macro WRITE_GBUFFER()
+  PACK_UNPACK_GBUFFER()
+  if (compatibility_mode == compatibility_mode_on)
+  {
+    WRITE_GBUFFER_THIN()
+  } else
+  {
+    hlsl(ps) {
+      struct GBUFFER_OUTPUT
+      {
+        float4 albedo_ao : SV_Target0;
+        float4 normal_material : SV_Target1;
+        float4 smoothness_reflectance_metallTranslucency_shadow : SV_Target2;
+      #ifdef MOTION_VECTORS_ENABLED
+        float4 motion_reactive : SV_Target3;
+      #endif
+      };
+      GBUFFER_OUTPUT write_gbuffer(PackedGbuffer gbuf)
+      {
+        GBUFFER_OUTPUT gbufOut;
+        gbufOut.albedo_ao = gbuf.albedo_ao;
+        gbufOut.normal_material = gbuf.normal_material;
+        gbufOut.smoothness_reflectance_metallTranslucency_shadow = gbuf.smoothness_reflectance_metallTranslucency_shadow;
+      #ifdef MOTION_VECTORS_ENABLED
+        gbufOut.motion_reactive = gbuf.motion_reactive;
+      #endif
+        return gbufOut;
+      }
+      GBUFFER_OUTPUT encode_gbuffer_raw(UnpackedGbuffer gbuffer)
+      {
+        return write_gbuffer(pack_gbuffer(gbuffer));
+      }
+      #if BLEND_GBUFFER
+      GBUFFER_OUTPUT encode_gbuffer_alpha_raw(UnpackedGbuffer gbuffer, half alpha)
+      {
+        GBUFFER_OUTPUT ret = write_gbuffer(pack_gbuffer(gbuffer));
+        ret.albedo_ao.w =  ret.normal_material.w =  ret.smoothness_reflectance_metallTranslucency_shadow.w = alpha;
+        return ret;
+      }
+      GBUFFER_OUTPUT encode_gbuffer_alpha3_raw(UnpackedGbuffer gbuffer, half3 alpha)
+      {
+        GBUFFER_OUTPUT ret = write_gbuffer(pack_gbuffer(gbuffer));
+        ret.albedo_ao.w = alpha.x;
+        ret.normal_material.w = alpha.y;
+        ret.smoothness_reflectance_metallTranslucency_shadow.w = alpha.z;
+        return ret;
+      }
+      #define encode_gbuffer_alpha(a,b,c,d) encode_gbuffer_alpha_raw(a,b)
+      #define encode_gbuffer_alpha3(a,b,c,d) encode_gbuffer_alpha3_raw(a,b)
+      #endif
+      #define encode_gbuffer(a,b,c) encode_gbuffer_raw(a)
+    }
+  }
+
+endmacro
+
+macro WRITE_GBUFFER_ALBEDO_NORMAL_DECAL()
+  (ps) { material_gbuf@smp2d = material_gbuf; }
+  PACK_UNPACK_GBUFFER()
+  hlsl(ps) {
+    struct GBUFFER_OUTPUT
+    {
+      float4 albedo_ao : SV_Target0;
+      float4 normal_smoothness_material : SV_Target1;
+    };
+    GBUFFER_OUTPUT write_gbuffer_albedo_normal_decal(PackedGbuffer gbuf)
+    {
+      GBUFFER_OUTPUT gbufOut;
+      gbufOut.albedo_ao = gbuf.albedo_ao;
+      gbufOut.normal_smoothness_material = gbuf.normal_smoothness_material;
+      return gbufOut;
+    }
+    GBUFFER_OUTPUT encode_gbuffer_albedo_normal_decal(UnpackedGbuffer gbuffer, int2 tci, float alpha)
+    {
+      return write_gbuffer_albedo_normal_decal(pack_gbuffer_albedo_normal(gbuffer, decode_normal_basis(texelFetch(material_gbuf, tci, 0)), alpha));
+    }
+  }
+
+endmacro
+
+macro INIT_READ_GBUFFER_ALBEDO(code)
+  BEGIN_ONCE(albedo_gbuf_read_included)
+  (code) { albedo_gbuf_read@smp2d = albedo_gbuf; }
+  END_ONCE()
+endmacro
+
+macro INIT_READ_GBUFFER_NORMAL(code)
+  BEGIN_ONCE(normal_gbuf_read_included)
+  (code) { normal_gbuf_read@smp2d = normal_gbuf; }
+  END_ONCE()
+endmacro
+
+macro INIT_READ_GBUFFER_MATERIAL(code)
+  BEGIN_ONCE(material_gbuf_read_included)
+  (code) { material_gbuf_read@smp2d = material_gbuf; }
+  END_ONCE()
+endmacro
+
+macro INIT_LOAD_GBUFFER_MATERIAL(code)
+  BEGIN_ONCE(material_gbuf_load_included)
+  (code) { material_gbuf_load@tex2d= material_gbuf; }
+  END_ONCE()
+endmacro
+
+macro INIT_READ_DYNAMIC_FLAG(code)
+  INIT_READ_GBUFFER_MATERIAL(code)
+endmacro
+
+macro INIT_READ_AUTOGEN_MOTION_VECTOR(code)
+  INIT_READ_GBUFFER_MATERIAL(code)
+endmacro
+
+macro INIT_READ_IS_HERO_COCKPIT(code)
+  INIT_READ_GBUFFER_MATERIAL(code)
+endmacro
+
+macro INIT_LOAD_IS_HERO_COCKPIT(code)
+  INIT_LOAD_GBUFFER_MATERIAL(code)
+endmacro
+
+macro INIT_READ_GBUFFER_SIMPLE_BASE(code)
+  INIT_READ_GBUFFER_ALBEDO(code)
+  INIT_READ_GBUFFER_NORMAL(code)
+endmacro
+
+macro INIT_READ_GBUFFER_SIMPLE()
+  INIT_READ_GBUFFER_SIMPLE_BASE(ps)
+endmacro
+
+macro INIT_READ_GBUFFER_BASE(code)
+  INIT_READ_GBUFFER_SIMPLE_BASE(code)
+  INIT_READ_GBUFFER_MATERIAL(code)
+endmacro
+
+macro INIT_READ_GBUFFER()
+  INIT_READ_GBUFFER_BASE(ps)
+endmacro
+
+macro INIT_READ_DEPTH_GBUFFER_BASE(code)
+  (code) {
+    depth_gbuf_read@smp2d = depth_gbuf;
+    gbuffer_depth_size_read@i2 = gbuffer_view_size;
+  }
+endmacro
+
+macro INIT_READ_DEPTH_GBUFFER()
+  INIT_READ_DEPTH_GBUFFER_BASE(ps)
+endmacro
+
+macro INIT_LOAD_DEPTH_GBUFFER_BASE(code)
+  (code) {
+    depth_gbuf_load@tex2d = depth_gbuf;
+    gbuffer_depth_size_load@i2 = gbuffer_view_size;
+  }
+endmacro
+
+macro INIT_LOAD_DEPTH_GBUFFER()
+  INIT_LOAD_DEPTH_GBUFFER_BASE(ps)
+endmacro
+
+macro INIT_RW_GBUFFERS(globally_coherent)
+  if (globally_coherent)
+  {
+    hlsl(cs) { #define RW_PREFIX globallycoherent}
+  }
+  else
+  {
+    hlsl(cs) { #define RW_PREFIX}
+  }
+  hlsl(cs) {
+    #include "gbuffer_rw_init_DNG.hlsl"
+  }
+endmacro
+
+macro USE_PARTIAL_PACK_UNPACK_GBUFF(code)
+  PACK_UNPACK_GBUFFER_BASE(code)
+  hlsl(code){
+    #include "gbuffer_partial_unpacking_DNG.hlsl"
+  }
+endmacro
+
+macro USE_READ_DEPTH_GBUFFER_BASE(code)
+  hlsl(code) {
+    float readGbufferDepth(float2 tc)
+    {
+      return tex2Dlod(depth_gbuf_read, float4(tc,0,0)).r;
+    }
+    float readGbufferDepth(float t, float c)
+    {
+      return readGbufferDepth(float2(t, c));
+    }
+  }
+endmacro
+
+macro USE_READ_DEPTH_GBUFFER()
+  USE_READ_DEPTH_GBUFFER_BASE(ps)
+endmacro
+
+macro USE_LOAD_DEPTH_GBUFFER_BASE(code)
+  hlsl(code) {
+    float loadGbufferDepth(int2 tc)
+    {
+      return texelFetch(depth_gbuf_load, tc, 0).r;
+    }
+  }
+endmacro
+
+macro USE_LOAD_DEPTH_GBUFFER()
+  USE_LOAD_DEPTH_GBUFFER_BASE(ps)
+endmacro
+
+macro INIT_SUBPASS_LOAD_DEPTH_GBUFFER(reg, iatt_idx)
+  hlsl(ps) {
+    SUBPASS_RESOURCE(depth_gbuf_read, reg, iatt_idx);
+  }
+endmacro
+
+macro USE_SUBPASS_LOAD_DEPTH_GBUFFER()
+  hlsl(ps) {
+   float loadGbufferDepth(int2 tci)
+   {
+     return SUBPASS_LOAD(depth_gbuf_read, tci).x;
+   }
+  }
+endmacro
+
+macro USE_READ_GBUFFER_NORMAL_BASE(code)
+  PACK_UNPACK_GBUFFER_BASE(code)
+  hlsl(code) {
+    uint readUnpackedGbufferMaterial(float2 tc)
+    {
+      half4 normal_material = tex2Dlod(normal_gbuf_read, float4(tc,0,0));
+      uint material, _unused_extra;
+      unpackMaterialExtra(normal_material, _unused_extra, material);
+      return material;
+    }
+    void readSSSParams(float2 tc, uint material, out half translucency, out uint sss_profile)
+    {
+      half4 gbuf3 = half4(tex2Dlod(material_gbuf_read, float4(tc,0,0)));
+      half _unused_shadow;
+      uint _unused_bitfield, _unused_sss_profile_or_shadow;
+      unpackSSSProfileShadowAndBitflied(gbuf3, material, sss_profile, _unused_shadow, _unused_bitfield, _unused_sss_profile_or_shadow);
+      unpackTranslucency(gbuf3, material, sss_profile, translucency);
+    }
+
+    void readSSSParams(float2 tc, out half translucency, out uint sss_profile)
+    {
+      uint material = readUnpackedGbufferMaterial(tc);
+      readSSSParams(tc, material, translucency, sss_profile);
+    }
+    float3 readPackedNormal(float2 tc, uint material)
+    {
+      half4 normal_material = tex2Dlod(normal_gbuf_read, float4(tc,0,0));
+      float3 normal;
+      unpackNormal(normal_material, material, normal);
+      return normal;
+    }
+    float3 readPackedNormal(float2 tc)
+    {
+      uint material = readUnpackedGbufferMaterial(tc);
+      return readPackedNormal(tc, material);
+    }
+    void readPackedGbufferNormalSmoothness(float2 tc, out float3 normal, out half smoothness)
+    {
+      normal = readPackedNormal(tc);
+      #if NO_SMOOTHNESS
+        smoothness = 0;
+      #else
+        unpackSmoothness(tex2Dlod(material_gbuf_read, float4(tc,0,0)), smoothness);
+      #endif
+    }
+    float3 loadGbufferNormal(uint2 coord)
+    {
+      half4 normal_material = texelFetch(normal_gbuf_read, coord, 0);
+      uint material, _unused_extra;
+      unpackMaterialExtra(normal_material, _unused_extra, material);
+
+      float3 normal;
+      unpackNormal(normal_material, material, normal);
+      return normal;
+    }
+  }
+endmacro
+
+macro USE_READ_GBUFFER_NORMAL()
+  USE_READ_GBUFFER_NORMAL_BASE(ps)
+endmacro
+
+macro USE_READ_DYNAMIC_FLAG(code)
+BEGIN_ONCE(use_read_dynamic_flag_defined)
+hlsl(code) {
+  uint isGbufferDynamic(float2 uv)
+  {
+    float shadow = tex2Dlod(material_gbuf_read, float4(uv, 0, 0)).w;
+    uint shadowAndDynamic = uint(shadow * 255 + 0.1);
+    uint dynamic = shadowAndDynamic & 1;
+    return dynamic;
+  }
+}
+END_ONCE()
+endmacro
+
+macro USE_READ_IS_HERO_COCKPIT(code)
+bool gbuffer_has_hero_cockpit = true;
+hlsl(code) {
+  uint isGbufferHeroCockpit(float2 uv)
+  {
+    float shadow = tex2Dlod(material_gbuf_read, float4(uv, 0, 0)).w;
+    uint shadowAndDynamic = uint(shadow * 255 + 0.1);
+    return (shadowAndDynamic & 4) >> 2;
+  }
+}
+endmacro
+
+macro USE_LOAD_IS_HERO_COCKPIT(code)
+bool gbuffer_has_hero_cockpit = true;
+hlsl(code) {
+  uint isGbufferHeroCockpit(float2 uv)
+  {
+    float shadow = texelFetch(material_gbuf_load, uv, 0).w;
+    uint shadowAndDynamic = uint(shadow * 255 + 0.1);
+    return (shadowAndDynamic & 4) >> 2;
+  }
+}
+endmacro
+
+macro USE_READ_GBUFFER_MATERIAL_DYNAMIC()
+  USE_READ_GBUFFER_MATERIAL_DYNAMIC_BASE(ps)
+endmacro
+
+macro INIT_LOAD_GBUFFER_BASE(code)
+  (code) {
+    albedo_gbuf_load@tex2d = albedo_gbuf;
+    normal_gbuf_load@tex2d = normal_gbuf;
+    material_gbuf_load@tex2d = material_gbuf;
+  }
+endmacro
+
+macro INIT_LOAD_GBUFFER()
+  INIT_LOAD_GBUFFER_BASE(ps)
+endmacro
+
+macro USE_LOAD_GBUFFER_BASE(code, load_bvh_flags)
+PACK_UNPACK_GBUFFER_BASE(code)
+hlsl(code){
+  PackedGbuffer loadPackedGbuffer(int2 tc)
+  {
+    PackedGbuffer gbuf;
+    gbuf.albedo_ao = texelFetch(albedo_gbuf_load, tc, 0);
+    gbuf.normal_material = texelFetch(normal_gbuf_load, tc, 0);
+    gbuf.smoothness_reflectance_metallTranslucency_shadow = texelFetch(material_gbuf_load, tc, 0);
+    return gbuf;
+  }
+  uint loadUnpackedPackedGbufferMaterial(uint2 coord)
+  {
+    half4 normal_material = texelFetch(normal_gbuf_load, coord, 0);
+    uint material, _unused_extra;
+    unpackMaterialExtra(normal_material, _unused_extra, material);
+    return material;
+  }
+  void loadPackedGbufferNormal(uint2 coord, out float3 normal)
+  {
+    half4 normal_material = texelFetch(normal_gbuf_load, coord, 0);
+    uint material = loadUnpackedPackedGbufferMaterial(coord);
+    unpackNormal(normal_material, material, normal);
+  }
+  void loadPackedGbufferNormalSmoothness(uint2 coord, out float3 normal, out half smoothness)
+  {
+    loadPackedGbufferNormal(coord, normal);
+
+    half4 packedGbuf2 = (half4)texelFetch(material_gbuf_load, coord, 0);
+    unpackSmoothness(packedGbuf2, smoothness);
+  }
+  ProcessedGbuffer loadProcessedGbuffer(int2 tc)
+  {
+    return processGbuffer(unpackGbuffer(loadPackedGbuffer(tc)));
+  }
+  half loadSmoothness(uint2 coord)
+  {
+    half4 packedGbuf2 = (half4)texelFetch(material_gbuf_load, coord, 0);
+    half smoothness;
+    unpackSmoothness(packedGbuf2, smoothness);
+    return smoothness;
+  }
+}
+endmacro
+
+macro USE_LOAD_GBUFFER()
+  USE_LOAD_GBUFFER_BASE(ps, 0)
+endmacro
+
+macro USE_READ_GBUFFER_BASE(code)
+
+USE_READ_GBUFFER_NORMAL_BASE(code)
+hlsl(code) {
+  PackedGbuffer readPackedGbuffer(float2 tc)
+  {
+    PackedGbuffer gbuf;
+    gbuf.albedo_ao = half4(tex2Dlod(albedo_gbuf_read, float4(tc,0,0)));
+    gbuf.normal_material = half4(tex2Dlod(normal_gbuf_read, float4(tc,0,0)));
+    gbuf.smoothness_reflectance_metallTranslucency_shadow = half4(tex2Dlod(material_gbuf_read, float4(tc,0,0)));
+    return gbuf;
+  }
+  ProcessedGbuffer readProcessedGbuffer(float2 tc)
+  {
+    return processGbuffer(unpackGbuffer(readPackedGbuffer(tc)));
+  }
+}
+endmacro
+
+macro USE_READ_GBUFFER()
+  USE_READ_GBUFFER_BASE(ps)
+endmacro
+
+macro INIT_READ_MOTION_BUFFER_BASE(code)
+  (code) {
+    motion_gbuf_read@smp2d = motion_gbuf;
+  }
+endmacro
+
+macro INIT_READ_MOTION_BUFFER()
+  INIT_READ_MOTION_BUFFER_BASE(ps)
+endmacro
+
+macro INIT_READ_RESOLVED_MOTION_BUFFER_BASE(code)
+  (code) {
+    resolved_motion_vectors@smp2d = resolved_motion_vectors;
+  }
+endmacro
+
+macro INIT_READ_RESOLVED_MOTION_BUFFER()
+  INIT_READ_RESOLVED_MOTION_BUFFER_BASE(ps)
+endmacro
+
+macro INIT_LOAD_MOTION_BUFFER_BASE(code)
+  (code) {
+    motion_gbuf_load@tex2d = motion_gbuf;
+  }
+endmacro
+
+macro USE_LOAD_MOTION_BUFFER_BASE(code)
+  hlsl(code) {
+    uint loadDynamic(int2 scr)
+    {
+      return !isinf(texelFetch(motion_gbuf_load, scr, 0).x);
+    }
+    float4 loadMotionBuffer(int2 scr)
+    {
+      return texelFetch(motion_gbuf_load, scr, 0);
+    }
+  }
+endmacro
+
+macro USE_READ_MOTION_BUFFER_BASE(code)
+  hlsl(code) {
+    float4 readMotionBuffer(float2 tc)
+    {
+      return tex2Dlod(motion_gbuf_read, float4(tc,0,0));
+    }
+    float4 readMotionBuffer(float t, float c)
+    {
+      return readMotionBuffer(float2(t, c));
+    }
+  }
+endmacro
+
+macro USE_READ_MOTION_BUFFER()
+  USE_READ_MOTION_BUFFER_BASE(ps)
+endmacro
+
+macro USE_READ_RESOLVED_MOTION_BUFFER_BASE(code)
+  hlsl(code) {
+    float4 readResolvedMotionBuffer(float2 tc)
+    {
+      return tex2Dlod(resolved_motion_vectors, float4(tc,0,0));
+    }
+    float4 readResolvedMotionBuffer(float t, float c)
+    {
+      return readResolvedMotionBuffer(float2(t, c));
+    }
+  }
+endmacro
+
+macro USE_READ_RESOLVED_MOTION_BUFFER()
+  USE_READ_RESOLVED_MOTION_BUFFER_BASE(ps)
+endmacro
+
+macro INIT_LOAD_BVH_FLAGS_BASE(code)
+endmacro
+
+macro USE_LOAD_BVH_FLAGS_BASE(code)
+  hlsl(code) {
+    uint loadBvhFlags(uint2 tci)
+    {
+      UnpackedGbuffer gbuffer = unpackGbuffer(loadPackedGbuffer(tci));
+      uint bvhFlags = 0;
+      bvhFlags |= gbuffer.isLandscape && gbuffer.material == SHADING_FOLIAGE ? BVH_GRASS : 0;
+      bvhFlags |= gbuffer.material == SHADING_FOLIAGE ? BVH_FOLIAGE : 0;
+      return bvhFlags;
+    }
+  }
+endmacro

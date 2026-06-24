@@ -1,0 +1,38 @@
+// Copyright (C) Gaijin Games KFT.  All rights reserved.
+
+#include "pipeline.h"
+#include <ioSys/tuc_fileIo.h>
+#include <ioSys/tuc_zlibIo.h>
+#include <osApiWrappers/tuc_files.h>
+#include <osApiWrappers/tuc_miscApi.h>
+#include "perfMon/tuc_statDrv.h"
+#include "globals.h"
+#include "vulkan_device.h"
+
+using namespace drv3d_vulkan;
+
+const uint32_t RaytracePipelineShaderConfig::stages[RaytracePipelineShaderConfig::count] = {};
+
+const uint32_t RaytracePipelineShaderConfig::registerIndexes[RaytracePipelineShaderConfig::count] = {
+  spirv::raytrace::REGISTERS_SET_INDEX};
+
+namespace drv3d_vulkan
+{
+
+template <>
+void RaytracePipeline::onDelayedCleanupFinish<CleanupTag::DESTROY>()
+{
+  shutdown();
+  delete this;
+}
+
+} // namespace drv3d_vulkan
+
+RaytracePipeline::RaytracePipeline(ProgramID, VulkanPipelineCacheHandle, LayoutType *l, const CreationInfo &) : BasePipeline(l) {}
+
+void RaytracePipeline::bind() {}
+
+void RaytracePipeline::copyRaytraceShaderGroupHandlesToMemory(uint32_t, uint32_t, uint32_t, void *)
+{
+  G_ASSERTF(false, "RaytracePipeline::copyRaytraceShaderGroupHandlesToMemory called on API without support");
+}

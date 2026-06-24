@@ -1,0 +1,13 @@
+include "modfx_bboard_render_inc.dshl"
+
+shader dafx_modfx_bboard_render
+{
+  PREPARE_MODFX_SHADER(dafx_modfx_bboard_render)
+  USE_MODFX_UBERSHADER()
+}
+
+shader dafx_modfx_bboard_render_atest
+{
+  PREPARE_MODFX_SHADER(dafx_modfx_bboard_render_atest)
+  USE_MODFX_UBERSHADER()
+}

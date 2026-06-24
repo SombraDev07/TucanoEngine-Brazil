@@ -1,0 +1,72 @@
+//
+// Tucano Engine 6.5 - Game Libraries
+// Copyright (C) Gaijin Games KFT.  All rights reserved.
+//
+#pragma once
+
+#include <3d/tuc_picMgr.h>
+#include <gui/tuc_stdGuiRender.h>
+#include <squirrel.h>
+#include <util/tuc_string.h>
+
+namespace Sqrat
+{
+class Table;
+}
+
+class SqModules;
+
+namespace darg
+{
+
+struct IGuiScene;
+class GuiScene;
+struct AsyncLoadRequest;
+
+
+class Picture
+{
+public:
+  Picture(HSQUIRRELVM vm);
+  Picture(HSQUIRRELVM vm, const char *name);
+  ~Picture();
+
+  void init(const char *name);
+  void onLoaded(PICTUREID pid, TEXTUREID tid, d3d::SamplerHandle smp, const Point2 &tcLt, const Point2 &tcRb,
+    const Point2 &picture_sz);
+  void onAsyncLoadStopped(AsyncLoadRequest *req);
+
+  IGuiScene *getScene() const;
+  bool isLoading() const { return loadReq != nullptr; }
+  const PictureManager::PicDesc &getPic();
+  BlendMode getBlendMode() const { return blendMode; }
+  const char *getName() const { return srcName; }
+  Point2 getLoadedPicSize();
+
+protected:
+  bool load(const char *name); //> return true if loaded, false if requested to load asynchronously
+
+public:
+  static constexpr TexFormat def_tex_format = TexFormat::SRGB_IN_UNORM;
+  TexFormat texFormat = def_tex_format;
+
+protected:
+  GuiScene *guiScene = nullptr;
+  AsyncLoadRequest *loadReq = nullptr;
+
+  PictureManager::PicDesc pic;
+  BlendMode blendMode = PREMULTIPLIED;
+
+  bool lazy = true;
+  String nameToLoadOnDemand;
+  String srcName;
+};
+
+
+class PictureImmediate : public Picture
+{
+public:
+  PictureImmediate(HSQUIRRELVM vm, const char *name);
+};
+
+} // namespace darg

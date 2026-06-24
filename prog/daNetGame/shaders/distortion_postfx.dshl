@@ -1,0 +1,69 @@
+include "antialiasing_type_inc.dshl"
+include "distortion_postfx_inc.dshl"
+include "heatHazeOffset.dshl"
+include "postfx_common.dshl"
+
+include_optional "distortion_game_modifiers_inc.dshl"
+
+define_macro_if_not_defined PROJECT_DISTORTION_MODIFIER_POSTFX()
+  hlsl(ps) {
+    void apply_distortion_uv_modifier(inout float2 uv) {}
+    void apply_post_distortion_color_modifier(inout float3 color, float2 uv) {}
+  }
+endmacro
+
+shader distortion_postfx {
+  color_write = rgba;
+
+  hlsl(ps) {
+    half3 sampleSceneColor(float2 uv)
+    {
+      return tex2Dlod(frame_tex, float4(uv,0,0)).rgb;
+    }
+    float sampleSceneAlpha(float2 uv)
+    {
+      return tex2Dlod(frame_tex, float4(uv,0,0)).a;
+    }
+    ##if antialiasing_type == tsr
+      #define SAMPLE_HAZE_SCENE_DEPTH(tc) sampleSceneAlpha(tc)
+    ##endif
+  }
+
+  INIT_HEAT_HAZE_OFFSET()
+  USE_HEAT_HAZE_OFFSET()
+  COMMON_POSTFX()
+
+  INIT_DISTORTION_POSTFX()
+  USE_DISTORTION_POSTFX()
+
+  PROJECT_DISTORTION_MODIFIER_POSTFX()
+
+  local float4 frame_tex_resolution = get_dimensions(frame_tex, 0);
+
+  (ps) {
+    frame_tex@smp2d = frame_tex;
+    frame_tex_resolution@f4 = (frame_tex_resolution.xy, 1/frame_tex_resolution.xy);
+  }
+
+  hlsl(ps) {
+    float4 distortion_postfx_ps(VsOutput input HW_USE_SCREEN_POS) : SV_Target0
+    {
+      apply_distortion_uv_modifier(input.tc);
+
+    ##if antialiasing_type == tsr
+      float pseudoDepth = sampleSceneAlpha(input.tc);
+      float alpha = pseudoDepth;
+    ##else
+      float alpha = 1.0;
+    ##endif
+
+      float3 frame = apply_distortion_postfx(input);
+      apply_post_distortion_color_modifier(frame, input.tc);
+
+      return float4(frame, alpha);
+    }
+  }
+
+  compile("target_vs", "postfx_vs");
+  compile("target_ps", "distortion_postfx_ps");
+}

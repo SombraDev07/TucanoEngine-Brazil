@@ -1,0 +1,29 @@
+include shaders_dx12_fast.blk
+
+"@override:outDumpName":t="*"
+outMiniDumpName:t="../../tools/common/compiledShaders/tools.exp"
+
+"@delete:source" {}
+source
+{
+  includePath:t="../../../prog/daNetGame/shaders"
+
+  file:t = "../rendinst_uv_debug.dshl"
+  file:t = "../rendinst_vcolor_layered.dshl"
+  file:t = "../rendinst_cliff.dshl"
+
+  file:t = "../dynamic_simple.dshl"
+  file:t = "../dynamic_transparent.dshl"
+  file:t = "../dynamic_simple_painted.dshl"
+  file:t = "../dynamic_alpha_blend.dshl"
+  file:t = "../dynamic_masked_chrome.dshl"
+  file:t = "../heightmap.dshl"
+  file:t = "../rendinst_clipmap.dshl"
+  file:t = "../heightmap_patches.dshl"
+  file:t = "spline_solid.dshl"
+  file:t = "rendinst_voxel.dshl"
+
+  include rendinstImpostorbakeableShadersList.blk
+}
+
+"@delete:explicit_var_ref" {}

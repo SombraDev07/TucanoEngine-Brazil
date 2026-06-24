@@ -1,0 +1,875 @@
+// Copyright (C) Gaijin Games KFT.  All rights reserved.
+
+#include <animChar/tuc_animCharacter2.h>
+#include <anim/tuc_animChannels.h>
+#include <anim/tuc_animBlend.h>
+#include <anim/tuc_animStateHolder.h>
+#include <anim/tuc_animBlendCtrl.h>
+#include <anim/tuc_animIrq.h>
+#include <anim/tuc_animKeyInterp.h>
+#include <math/tuc_quatInterp.h>
+#include <perfMon/tuc_statDrv.h>
+#include <generic/tuc_tab.h>
+#include <math/tuc_geomTree.h>
+#include <math/tuc_geomTreeMap.h>
+#include <phys/tuc_fastPhys.h>
+#include <phys/tuc_physResource.h>
+#include <gameRes/tuc_stdGameRes.h>
+#include <gameRes/tuc_gameResSystem.h>
+#include <ioSys/tuc_dataBlock.h>
+#include <ioSys/tuc_roDataBlock.h>
+#include <anim/tuc_animPureInterface.h>
+#include <animChar/tuc_animCharacter2.h>
+
+#include <debug/tuc_log.h>
+#include <debug/tuc_debug.h>
+#include <startup/tuc_globalSettings.h>
+// #include <debug/tuc_debug3d.h>
+#include <supp/tuc_alloca.h>
+
+using namespace AnimV20;
+
+#if MEASURE_PERF
+#include <perfMon/tuc_perfMonStat.h>
+#include <perfMon/tuc_perfTimer2.h>
+#include <startup/tuc_globalSettings.h>
+
+static PerformanceTimer2 perf_tm;
+static PerformanceTimer2 perf_tm2, perf_tm3;
+static int perf_cnt = 0;
+static int perf_frameno_start = 0;
+namespace perfanimgblend
+{
+extern PerformanceTimer2 perf_tm;
+}
+#endif
+
+namespace AnimCharV20
+{
+bool (*trace_static_multiray)(dag::Span<AnimCharV20::LegsIkRay> traces, bool down, intptr_t ctx) = NULL;
+} // namespace AnimCharV20
+
+#define debug(...) logmessage(_MAKE4C('ANIM'), __VA_ARGS__)
+//
+// Animchar base component
+//
+AnimcharBaseComponent::AnimcharBaseComponent() :
+  animGraph(NULL),
+  animMap(midmem),
+  originalNodeTree(NULL),
+  animValid(false),
+  forceAnimUpdate(false),
+  magic(MAGIC_VALUE),
+  originLinVelStorage(NULL),
+  originAngVelStorage(NULL),
+  centerNodeBsphRad(0),
+  centerNodeIdx(0),
+  fastPhysSystem(NULL),
+  totalDeltaTime(0),
+  postCtrl(NULL),
+  motionMatchingController(nullptr),
+  animcharDebugContext(NULL)
+{
+  node0.pOfs = v_zero();
+  node0.pScale_id = V_C_ONE;
+  node0.sScale = V_C_ONE;
+  node0.setChanNodeId(-2);
+  charDepNodeId = dag::Index16();
+  charDepBasePYofs = 0;
+}
+
+AnimcharBaseComponent::~AnimcharBaseComponent()
+{
+  for (int i = 0; i < attachment.size(); i++)
+    releaseAttachment(i);
+  clear_and_shrink(attachment);
+  clear_and_shrink(attachmentSlotId);
+
+  destroyDumpBlenderDataContext();
+  del_it(fastPhysSystem);
+  setOriginalNodeTreeRes(NULL);
+
+  if (animcharDebugContext)
+    del_it(animcharDebugContext);
+
+  if (physObjData)
+    release_game_resource_ex(physObjData, PhysObjGameResClassId);
+}
+
+void AnimcharBaseComponent::setFastPhysSystem(FastPhysSystem *system)
+{
+  if (fastPhysSystem == system)
+    return;
+
+  totalDeltaTime = 0;
+  fastPhysSystem = system;
+
+  nodeTree.invalidateWtm();
+  vec3f world_translate = nodeTree.translateToZero();
+  nodeTree.calcWtm();
+  nodeTree.translate(world_translate);
+
+  if (fastPhysSystem)
+    fastPhysSystem->init(nodeTree);
+
+  nodeTree.invalidateWtm();
+  recalcWtm();
+}
+
+void AnimcharBaseComponent::setFastPhysSystemGravityDirection(const Point3 &gravity_direction)
+{
+  if (fastPhysSystem)
+    fastPhysSystem->gravityDirection = gravity_direction;
+}
+
+bool AnimcharBaseComponent::resetFastPhysSystem()
+{
+  if (!fastPhysSystem)
+    return true;
+  if (!originalNodeTree)
+    return false;
+  if (nodeTree.empty())
+    return false;
+
+  FastPhysSystem *fpsys = fastPhysSystem;
+  mat44f tm = nodeTree.getRootTm();
+  vec3f wofs = nodeTree.getWtmOfs();
+
+  nodeTree = *originalNodeTree;
+  nodeTree.getRootTm() = tm;
+  nodeTree.setWtmOfs(wofs);
+  nodeTree.invalidateWtm();
+
+  fastPhysSystem = NULL;
+  invalidateAnim();
+  calcAnimWtm(true);
+
+  totalDeltaTime = 0;
+  fastPhysSystem = fpsys;
+  fastPhysSystem->reset(nodeTree.getWtmOfs());
+
+  return true;
+}
+
+void AnimcharBaseComponent::setPostController(IAnimCharPostController *ctrl)
+{
+  if (postCtrl == ctrl)
+    return;
+
+  postCtrl = ctrl;
+  recalcWtm();
+}
+
+void AnimcharBaseComponent::setTm(const TMatrix &tm, bool setup_wofs)
+{
+  mat44f tm4;
+  v_mat44_make_from_43cu(tm4, tm.array);
+  setTm(tm4, setup_wofs);
+}
+void AnimcharBaseComponent::setTm(vec4f v_pos, vec3f v_dir, vec3f v_up)
+{
+  vec3f v_right = v_norm3(v_cross3(v_up, v_dir));
+  v_dir = v_cross3(v_right, v_up);
+  mat44f tm4;
+  tm4.col0 = v_neg(v_right);
+  tm4.col1 = v_up;
+  tm4.col2 = v_neg(v_dir);
+  tm4.col3 = v_pos;
+
+  setTm(tm4);
+}
+void AnimcharBaseComponent::setTm(const Point3 &pos, const Point3 &dir, const Point3 &up)
+{
+  vec4f v3mask = v_cast_vec4f(V_CI_MASK1110);
+  setTm(v_or(v_and(v_ldu(&pos.x), v3mask), V_C_UNIT_0001), v_and(v_ldu(&dir.x), v3mask), v_and(v_ldu(&up.x), v3mask));
+}
+void AnimcharBaseComponent::setPos(const Point3 &pos)
+{
+  nodeTree.changeRootPos(v_perm_xyzd(v_ldu(&pos.x), V_C_UNIT_0001));
+  nodeTree.invalidateWtm();
+}
+void AnimcharBaseComponent::setDir(float ax, float ay, float az)
+{
+  if (nodeTree.empty())
+    return;
+  mat44f &root_tm = nodeTree.getRootTm();
+  Matrix3 m = rotxM3(ax) * rotyM3(ay) * rotzM3(az);
+
+  root_tm.col0 = v_and(v_ldu(m.m[0]), v_cast_vec4f(V_CI_MASK1110));
+  root_tm.col1 = v_and(v_ldu(m.m[1]), v_cast_vec4f(V_CI_MASK1110));
+  root_tm.col2 = v_and(v_ldu(m.m[2]), v_cast_vec4f(V_CI_MASK1110));
+  nodeTree.invalidateWtm();
+}
+
+void AnimcharBaseComponent::getTm(mat44f &tm) const
+{
+  if (nodeTree.empty())
+    return;
+  auto &root_tm = nodeTree.getRootTm();
+  tm.col0 = root_tm.col0;
+  tm.col1 = root_tm.col1;
+  tm.col2 = root_tm.col2;
+  tm.col3 = v_add(root_tm.col3, nodeTree.getWtmOfs());
+}
+
+void AnimcharBaseComponent::getTm(TMatrix &tm) const
+{
+  if (nodeTree.empty())
+    return;
+  mat44f root_tm = nodeTree.getRootTm();
+  root_tm.col3 = v_add(root_tm.col3, nodeTree.getWtmOfs());
+  v_mat_43cu_from_mat44(tm.array, root_tm);
+}
+
+Point3 AnimcharBaseComponent::getPos(bool recalc_anim_if_needed)
+{
+  if (recalc_anim_if_needed)
+    calcAnimWtm(true);
+
+  if (!nodeTree.empty())
+  {
+    auto &root_tm = nodeTree.getRootTm();
+    Point3 ret;
+    v_stu_p3(&ret.x, v_add(root_tm.col3, nodeTree.getWtmOfs()));
+    return ret;
+  }
+  return Point3(0, 0, 0);
+}
+
+void AnimcharBaseComponent::registerIrqHandler(int irq, IGenericIrq *handler)
+{
+  if (irq < 0)
+    return;
+  if (irq >= irqHandlers.size())
+    irqHandlers.resize(irq + 1);
+  irqHandlers[irq].push_back(handler);
+}
+void AnimcharBaseComponent::unregisterIrqHandler(int irq, IGenericIrq *handler)
+{
+  if (irq >= 0 && irq >= irqHandlers.size())
+    return;
+  for (IrqTab &itab : (irq < 0 ? make_span(irqHandlers) : make_span(&irqHandlers[irq], 1)))
+    for (int i = itab.size() - 1; i >= 0; --i)
+      if (itab[i] == handler)
+        erase_items(itab, i, 1);
+}
+
+void AnimcharBaseComponent::reset()
+{
+  resetAnim();
+  totalDeltaTime = 0;
+
+  if (fastPhysSystem)
+    fastPhysSystem->reset(nodeTree.getWtmOfs());
+}
+
+void AnimcharBaseComponent::resetFastPhysWtmOfs(const vec3f wofs)
+{
+  if (fastPhysSystem)
+    fastPhysSystem->reset(wofs);
+}
+
+PhysicsResource *AnimcharBaseComponent::getPhysicsResource() const { return physObjData ? physObjData->physRes.get() : nullptr; }
+
+void AnimcharBaseComponent::recalcWtm()
+{
+  if (!nodeTree.isWtmValid(false))
+    recalcWtm(nodeTree.translateToZero());
+  else
+    postRecalcWtm();
+}
+
+void AnimcharBaseComponent::recalcWtm(vec3f world_translate)
+{
+  nodeTree.calcWtm();
+  nodeTree.translate(world_translate);
+  postRecalcWtm();
+}
+
+void AnimcharBaseComponent::forcePostRecalcWtm(real dt)
+{
+  totalDeltaTime = dt;
+  postRecalcWtm();
+}
+
+void AnimcharBaseComponent::postRecalcWtm()
+{
+  //== call external node post-processing
+
+  if (postCtrl)
+    postCtrl->update(totalDeltaTime, nodeTree, this);
+
+  if (fastPhysSystem && fastPhysSystem->enabled && totalDeltaTime > 0)
+    fastPhysSystem->update(totalDeltaTime, nodeTree.getWtmOfs());
+
+  if (recalcableAttachments || attachment.size() > sizeof(recalcableAttachments) * CHAR_BIT)
+    recalcAttachments();
+
+  totalDeltaTime = 0;
+}
+
+void AnimcharBaseComponent::updateFastPhys(const float dt)
+{
+  if (fastPhysSystem && fastPhysSystem->enabled)
+    fastPhysSystem->update(dt, nodeTree.getWtmOfs());
+}
+
+void AnimcharBaseComponent::act(real dt, bool calc_anim)
+{
+  // DEBUG_CTX("act (dt=%.4f)", dt);
+  totalDeltaTime += dt;
+
+  if (!animState)
+  {
+    recalcWtm();
+    return;
+  }
+#if MEASURE_PERF
+  perf_tm.go();
+#endif
+
+  AnimcharIrqHandler ih{&irq, this};
+  animState->advance(dt);
+  animValid = false;
+
+  if (originLinVelStorage || originAngVelStorage)
+  {
+    AnimBlender::TlsContext &tls = animGraph->selectBlenderCtx(&irq, this);
+    animGraph->blendOriginVel(tls, *animState, true);
+    if (originLinVelStorage && !nodeTree.empty())
+    {
+      vec3f v = tls.originLinVel;
+      v_stu_p3(&originLinVelStorage->x, v_mat44_mul_vec3v(nodeTree.getRootTm(), v));
+    }
+    if (originAngVelStorage)
+    {
+      // TMatrix &wtm = root->tm;
+      // Point3 v = animGraph->getBlendedOriginAngVel();
+      //*originAngVelStorage = wtm.getcol(0)*v[0] + wtm.getcol(1)*v[1] + wtm.getcol(2)*v[2];
+      v_stu_p3(&originAngVelStorage->x, tls.originAngVel);
+      originAngVelStorage->y = -originAngVelStorage->y;
+    }
+  }
+  calcAnimWtm(forceAnimUpdate || calc_anim);
+#if MEASURE_PERF
+  perf_tm.pause();
+  perf_cnt++;
+#if MEASURE_PERF_FRAMES
+  if (::tucano_frame_no() > perf_frameno_start + MEASURE_PERF_FRAMES)
+#else
+  if (perf_cnt >= MEASURE_PERF)
+#endif
+  {
+    perfmonstat::animchar_act_cnt = perf_cnt;
+    perfmonstat::animchar_act_time_usec = perf_tm.getTotalUsec();
+    perfmonstat::animchar_blendAnim_getprs_time_usec = perf_tm2.getTotalUsec();
+    perfmonstat::animchar_blendAnim_pbc_time_usec = perf_tm3.getTotalUsec();
+    perfmonstat::generation_counter++;
+
+    perf_tm.reset();
+    perf_tm2.reset();
+    perf_tm3.reset();
+    perf_cnt = 0;
+    perf_frameno_start = ::tucano_frame_no();
+  }
+#endif
+}
+
+
+void AnimcharBaseComponent::resetAnim()
+{
+  // reset/init AnimationGraph
+  if (animState)
+  {
+    animState->reset();
+    animGraph->resetBlendNodesState(*animState);
+    animGraph->postBlendInit(*animState, nodeTree);
+    // DEBUG_CTX("animState.size=%d", animState->getSize());
+  }
+  if (originalNodeTree && nodeTree.nodeCount() > 1)
+  {
+    memcpy(&nodeTree.getRootTm() + 1, &originalNodeTree->getRootTm() + 1, sizeof(mat44f) * (nodeTree.nodeCount() - 1));
+    memcpy(&nodeTree.getRootWtmRel() + 1, &originalNodeTree->getRootWtmRel() + 1, sizeof(mat44f) * (nodeTree.nodeCount() - 1));
+  }
+}
+
+bool AnimcharBaseComponent::load(const AnimCharCreationProps &props, GeomNodeTree *skeleton, const AnimGraphResData *agRes,
+  const DynamicPhysObjectData *physRes)
+{
+  if (!skeleton)
+    return false;
+  loadData(props, skeleton, agRes ? agRes->graph.get() : nullptr);
+
+  if (auto poData = (DynamicPhysObjectData *)physRes; poData && poData->physRes)
+  {
+    physObjData = poData;
+    game_resource_add_ref_ex(physObjData, PhysObjGameResClassId);
+  }
+
+  centerNodeIdx = props.centerNode.empty() ? dag::Index16(0) : nodeTree.findNodeIndex(props.centerNode.c_str());
+  if (!centerNodeIdx)
+  {
+    logwarn("center node \"%s\" not found, Root is used instead (animchar: %s)", props.centerNode, creationInfo.resName);
+    centerNodeIdx = dag::Index16(0);
+  }
+  centerNodeBsphRad = props.bsphRad;
+  return true;
+}
+
+void AnimcharBaseComponent::loadData(const AnimCharCreationProps &props, GeomNodeTree *skeleton, AnimationGraph *ag)
+{
+  setOriginalNodeTreeRes(skeleton);
+  if (skeleton)
+    nodeTree = *skeleton;
+
+  if (props.useCharDep && ag)
+  {
+    float *p = (float *)&node0.pOfs;
+    p[0] = p[2] = p[3] = 0;
+    p[1] = props.pyOfs;
+
+    p = (float *)&node0.pScale_id;
+    p[0] = props.pxScale;
+    p[1] = props.pyScale;
+    p[2] = props.pzScale;
+    p[3] = 0;
+
+    p = (float *)&node0.sScale;
+    p[0] = p[1] = p[2] = p[3] = props.sScale;
+
+    node0.setChanNodeId(ag->getNodeId(props.rootNode.c_str()));
+    charDepNodeId = nodeTree.findNodeIndex(props.rootNode.c_str());
+    charDepBasePYofs = props.pyOfs;
+  }
+
+  animGraph = ag;
+  if (animGraph)
+  {
+    setupAnim();
+    resetAnim();
+  }
+
+  if (const RoDataBlock *b = props.props.get())
+  {
+    int nid = b->getNameId("attachment");
+    decltype(attachmentSlotId) slots;
+    slots.reserve(48);
+
+    for (int i = 0; i < b->blockCount(); i++)
+      if (b->getBlock(i)->getBlockNameId() == nid)
+      {
+        const char *slot_nm = b->getBlock(i)->getStr("slot", NULL);
+        int slot_id = AnimCharV20::addSlotId(slot_nm);
+        if (slot_id < 0)
+        {
+          logerr("bad slot <%s> in block #%d (animchar %s)", slot_nm, i + 1, creationInfo.resName);
+          continue;
+        }
+        if (find_value_idx(slots, slot_id) < 0)
+        {
+          G_FAST_ASSERT(slot_id == decltype(slots)::value_type(slot_id)); // No overflow
+          slots.push_back(slot_id);
+        }
+        else
+          logerr("duplicate slot <%s> definition in block #%d (animchar %s)", slot_nm, i + 1, creationInfo.resName);
+      }
+
+    recalcableAttachments = 0;
+    clear_and_resize(attachment, slots.size());
+    mem_set_0(attachment);
+    slots.shrink_to_fit();
+    attachmentSlotId = eastl::move(slots);
+
+    for (int i = 0; i < b->blockCount(); i++)
+      if (b->getBlock(i)->getBlockNameId() == nid)
+      {
+        const char *slot_nm = b->getBlock(i)->getStr("slot", NULL);
+        int slot_id = AnimCharV20::addSlotId(slot_nm);
+        if (slot_id < 0)
+          continue;
+        int idx = find_value_idx(attachmentSlotId, slot_id);
+        G_ASSERTF(idx >= 0, "slot_id=%d blk #%d", slot_id, i + 1);
+        const char *node_nm = b->getBlock(i)->getStr("node", NULL);
+        attachment[idx].nodeIdx = node_nm ? nodeTree.findNodeIndex(node_nm) : (nodeTree.empty() ? dag::Index16() : dag::Index16(0));
+        if (node_nm && !attachment[idx].nodeIdx)
+        {
+          attachment[idx].nodeIdx = nodeTree.empty() ? dag::Index16() : dag::Index16(0);
+
+          char buf[4 << 10];
+          logerr("slot <%s> refers to bad node <%s>%s", slot_nm, node_nm, dgs_get_fatal_context(buf, sizeof(buf)));
+        }
+        TMatrix tm = b->getBlock(i)->getTm("tm", TMatrix::IDENT);
+        attachment[idx].tm.col0 = v_and(v_ldu(tm.m[0]), v_cast_vec4f(V_CI_MASK1110));
+        attachment[idx].tm.col1 = v_and(v_ldu(tm.m[1]), v_cast_vec4f(V_CI_MASK1110));
+        attachment[idx].tm.col2 = v_and(v_ldu(tm.m[2]), v_cast_vec4f(V_CI_MASK1110));
+        attachment[idx].tm.col3 = v_perm_xyzd(v_ldu(tm.m[3]), V_C_UNIT_0001);
+      }
+  }
+}
+
+void AnimcharBaseComponent::cloneTo(AnimcharBaseComponent *as, bool reset_anim) const
+{
+  TIME_PROFILE_DEV(animchar_clone);
+
+  // Reset animState pointer before animGraph. animState references graph so if the char we are cloning in to was
+  // the last char using this graph, we need to reset it's state before reseting the graph.
+  as->animState.reset(NULL);
+
+  as->animGraph = animGraph;
+  as->nodeTree = nodeTree;
+  as->node0 = node0;
+  as->charDepNodeId = charDepNodeId;
+  as->charDepBasePYofs = charDepBasePYofs;
+  as->physObjData = physObjData;
+  if (physObjData)
+    game_resource_add_ref_ex(physObjData, PhysObjGameResClassId);
+
+  if (originalNodeTree)
+    as->setOriginalNodeTreeRes(originalNodeTree);
+
+  if (animGraph)
+  {
+    as->animMap = animMap;
+    as->animMapPRS = animMapPRS;
+    as->animState.reset(new AnimGraphStateHolder(*animState));
+  }
+  as->creationInfo = creationInfo;
+  as->centerNodeBsphRad = centerNodeBsphRad;
+  as->centerNodeIdx = centerNodeIdx;
+
+  as->recalcableAttachments = recalcableAttachments;
+  as->attachmentSlotId = attachmentSlotId;
+  as->attachment = attachment;
+  for (int i = 0; i < attachment.size(); i++)
+  {
+    as->attachment[i].animChar = NULL;
+    as->attachment[i].nodeIdx = attachment[i].nodeIdx;
+    as->attachment[i].tm = attachment[i].tm;
+    as->attachment[i].uid = INVALID_ATTACHMENT_UID;
+    as->attachment[i].recalcable = false;
+  }
+
+  if (reset_anim && animGraph)
+    as->resetAnim();
+}
+
+int AnimcharBaseComponent::setAttachedChar(int slot_id, attachment_uid_t uid, AnimcharBaseComponent &attChar, bool recalcable)
+{
+  int idx = slot_id >= 0 ? find_value_idx(attachmentSlotId, slot_id) : -1;
+  if (idx < 0)
+    return idx;
+  releaseAttachment(idx);
+  attachment[idx].animChar = &attChar;
+  attachment[idx].uid = uid;
+  attachment[idx].recalcable = recalcable;
+  if (recalcable && idx < sizeof(recalcableAttachments) * CHAR_BIT)
+    recalcableAttachments |= decltype(recalcableAttachments)(1) << idx;
+  return idx;
+}
+
+int AnimcharBaseComponent::getAttachmentSlotsCount() const { return attachment.size(); }
+int AnimcharBaseComponent::getAttachmentSlotId(int char_slot_idx) const
+{
+  return char_slot_idx >= 0 && char_slot_idx < attachmentSlotId.size() ? attachmentSlotId[char_slot_idx] : -1;
+}
+AnimcharBaseComponent *AnimcharBaseComponent::getAttachedChar(int slot_id) const
+{
+  int idx = slot_id >= 0 ? find_value_idx(attachmentSlotId, slot_id) : -1;
+  if (idx < 0)
+    return NULL;
+  return attachment[idx].animChar;
+}
+GeomNodeTree *AnimcharBaseComponent::getAttachedSkeleton(int slot_id) const
+{
+  int idx = slot_id >= 0 ? find_value_idx(attachmentSlotId, slot_id) : -1;
+  if (idx < 0)
+    return NULL;
+  return attachment[idx].animChar ? &attachment[idx].animChar->getNodeTree() : NULL;
+}
+const mat44f *AnimcharBaseComponent::getAttachmentTm(int slot_id) const
+{
+  int idx = slot_id >= 0 ? find_value_idx(attachmentSlotId, slot_id) : -1;
+  if (idx < 0)
+    return NULL;
+  return &attachment[idx].tm;
+}
+const mat44f *AnimcharBaseComponent::getSlotNodeWtm(int slot_id) const
+{
+  int idx = slot_id >= 0 ? find_value_idx(attachmentSlotId, slot_id) : -1;
+  if (idx < 0)
+    return NULL;
+  return &nodeTree.getNodeWtmRel(attachment[idx].nodeIdx);
+}
+
+bool AnimcharBaseComponent::initAttachmentTmAndNodeWtm(int slot_id, mat44f &attach_tm) const
+{
+  int idx = slot_id >= 0 ? find_value_idx(attachmentSlotId, slot_id) : -1;
+  if (idx < 0)
+    return false;
+  v_mat44_mul(attach_tm, nodeTree.getNodeWtmRel(attachment[idx].nodeIdx), attachment[idx].tm);
+  return true;
+}
+
+dag::Index16 AnimcharBaseComponent::getSlotNodeIdx(int slot_id) const
+{
+  int idx = slot_id >= 0 ? find_value_idx(attachmentSlotId, slot_id) : -1;
+  if (idx < 0)
+    return {};
+  return attachment[idx].nodeIdx;
+}
+
+void AnimcharBaseComponent::releaseAttachment(int idx)
+{
+  if (idx < 0 || idx >= attachment.size())
+    return;
+  attachment[idx].uid = INVALID_ATTACHMENT_UID;
+  attachment[idx].animChar = NULL;
+  if (idx < sizeof(recalcableAttachments) * CHAR_BIT)
+    recalcableAttachments &= ~(decltype(recalcableAttachments)(1) << idx);
+}
+
+void AnimcharBaseComponent::setupAnim()
+{
+  if (!animGraph)
+    return;
+
+  animMap.reserve(nodeTree.nodeCount());
+  if (originalNodeTree)
+    animMapPRS.reserve(nodeTree.nodeCount() * 3);
+  if (node0.chanNodeId() != -2)
+  {
+    G_ASSERTF(originalNodeTree || node0.chanNodeId() == -2, "originalNodeTree=%p node0.chanNodeId=%d", originalNodeTree,
+      node0.chanNodeId());
+  }
+
+  for (dag::Index16 i(0), ie(nodeTree.nodeCount()); i != ie; ++i)
+  {
+    AnimMap am;
+    am.geomId = i;
+    am.animId = animGraph->getNodeId(nodeTree.getNodeName(i));
+    if (am.animId != -1)
+    {
+      if (am.animId == node0.chanNodeId())
+        insert_items(animMap, 0, 1, &am);
+      else
+        animMap.push_back(am);
+
+      if (originalNodeTree)
+      {
+        int base = (am.animId == node0.chanNodeId()) ? insert_items(animMapPRS, 0, 3) : append_items(animMapPRS, 3);
+        v_mat4_decompose(originalNodeTree->getNodeTm(i), animMapPRS[base + 0], animMapPRS[base + 1], animMapPRS[base + 2]);
+      }
+    }
+  }
+  animMap.shrink_to_fit();
+  animMapPRS.shrink_to_fit();
+
+  animState.reset(new AnimGraphStateHolder(*animGraph));
+  // DEBUG_CTX("setup animGraph: %d/%d nodes", animMap.size(), nmb.totalNodes);
+}
+
+void AnimcharBaseComponent::createDumpBlenderDataContext(bool dump_all_nodes)
+{
+  AnimcharDebugContext *debugContext = createOrReturnExistingDebugContext();
+  destroyDumpBlenderDataContext();
+  debugContext->dumpBlenderDataContext = animGraph ? animGraph->createDumpBlenderDataContext(&nodeTree, dump_all_nodes) : NULL;
+}
+void AnimcharBaseComponent::destroyDumpBlenderDataContext()
+{
+  if (!animcharDebugContext)
+    return;
+  if (animcharDebugContext->dumpBlenderDataContext)
+    animGraph->destroyDumpBlenderDataContext(animcharDebugContext->dumpBlenderDataContext);
+  animcharDebugContext->dumpBlenderDataContext = NULL;
+}
+const DataBlock *AnimcharBaseComponent::getDebugBlenderState(bool dump_tm)
+{
+  AnimcharDebugContext *debugContext = createOrReturnExistingDebugContext();
+  if (animGraph && !debugContext->dumpBlenderDataContext)
+    createDumpBlenderDataContext(false);
+  return animGraph ? animGraph->getDebugBlenderState(debugContext->dumpBlenderDataContext, *animState, dump_tm) : NULL;
+}
+const DataBlock *AnimcharBaseComponent::getDebugNodemasks()
+{
+  AnimcharDebugContext *debugContext = createOrReturnExistingDebugContext();
+  if (animGraph && !debugContext->dumpBlenderDataContext)
+    createDumpBlenderDataContext(false);
+  return animGraph ? animGraph->getDebugNodemasks(debugContext->dumpBlenderDataContext) : NULL;
+}
+
+void AnimcharBaseComponent::calcAnimWtm(bool may_calc_anim)
+{
+  nodeTree.verifyOnlyTmFast();
+  if (animGraph && !animValid && may_calc_anim)
+  {
+    AnimBlender::TlsContext *tls = NULL;
+    nodeTree.invalidateWtm();
+    vec3f world_translate = nodeTree.translateToZero();
+    bool haveBlend = false;
+    if (!postCtrl || !postCtrl->overridesBlender())
+    {
+      haveBlend |= animGraph->blend(*(tls = &animGraph->selectBlenderCtx(&irq, this)), *animState, getCharDepModif());
+    }
+    if (haveBlend && tls)
+    {
+#if MEASURE_PERF
+      perfanimgblend::perf_tm.go();
+      perf_tm2.go();
+#endif
+
+      mat44f *gn_tm_base = &nodeTree.getRootTm();
+      if (node0.chanNodeId() != -2)
+      {
+        const vec3f *p, *s;
+        const quat4f *r;
+
+        if (node0.chanNodeId() >= 0)
+        {
+          G_ASSERT(node0.chanNodeId() == animMap[0].animId);
+          animGraph->getNodeTm(*tls, animMap[0].animId, gn_tm_base[animMap[0].geomId.index()], &animMapPRS[0]);
+          for (int i = 1, e = animMap.size(); i < e; i++)
+          {
+            animGraph->getNodePRS(*tls, animMap[i].animId, &p, &r, &s, animMapPRS.data() + i * 3);
+            if (r)
+              v_mat44_compose(gn_tm_base[animMap[i].geomId.index()], p ? *p : animMapPRS[i * 3 + 0], *r,
+                s ? *s : animMapPRS[i * 3 + 2]);
+          }
+        }
+        else
+          for (int i = 0, e = animMap.size(); i < e; i++)
+          {
+            animGraph->getNodePRS(*tls, animMap[i].animId, &p, &r, &s, animMapPRS.data() + i * 3);
+            if (r)
+              v_mat44_compose(gn_tm_base[animMap[i].geomId.index()], animMapPRS[i * 3 + 0], *r, animMapPRS[i * 3 + 2]);
+          }
+      }
+      else
+      {
+        for (int i = 0, e = animMap.size(); i < e; i++)
+          animGraph->getNodeTm(*tls, animMap[i].animId, gn_tm_base[animMap[i].geomId.index()],
+            animMapPRS.data() ? animMapPRS.data() + i * 3 : NULL);
+      }
+#if MEASURE_PERF
+      perf_tm2.pause();
+      perfanimgblend::perf_tm.pause();
+#endif
+    }
+
+    nodeTree.verifyOnlyTmFast();
+    nodeTree.calcWtm();
+
+#if MEASURE_PERF
+    perfanimgblend::perf_tm.go();
+    perf_tm3.go();
+#endif
+    // post-blend processing
+    if (tls)
+    {
+      AnimPostBlendCtrl::Context ctx(*originalNodeTree, this, (float *)alloca(animGraph->getPbcWtParamCount() * sizeof(float)),
+        animGraph->getPbcWtParamCount(), node0.chanNodeId() < -1 ? NULL : &node0.sScale, &irq, this, world_translate);
+      animGraph->postBlendProcess(*tls, *animState, nodeTree, ctx);
+    }
+
+    if (postCtrl)
+      postCtrl->onPostAnimBlend(nodeTree, world_translate);
+#if MEASURE_PERF
+    perf_tm3.pause();
+    perfanimgblend::perf_tm.pause();
+#endif
+
+    nodeTree.verifyOnlyTmFast();
+    recalcWtm(world_translate);
+
+    animValid = true;
+    return;
+  }
+
+  recalcWtm();
+}
+
+void AnimcharBaseComponent::recalcAttachments()
+{
+  for (int i = 0, e = attachment.size(); i < e; i++)
+  {
+    G_ASSERTF(nodeTree.isIndexValid(attachment[i].nodeIdx), "nodeIdx=%d nodeTree=%p (%d nodes)", (int)attachment[i].nodeIdx, &nodeTree,
+      nodeTree.nodeCount());
+    if (attachment[i].animChar && attachment[i].recalcable)
+    {
+      mat44f tm;
+      //== we could use bitflag for identity tm to skip mat44f multiplication (but for now ALL tms are not identical)
+      v_mat44_mul(tm, nodeTree.getNodeWtmRel(attachment[i].nodeIdx), attachment[i].tm);
+      attachment[i].animChar->setTm(tm);
+      attachment[i].animChar->doRecalcAnimAndWtm();
+    }
+  }
+}
+
+void AnimcharBaseComponent::setOriginalNodeTreeRes(GeomNodeTree *n)
+{
+  if (n)
+    ::game_resource_add_ref_ex(n, GeomNodeTreeGameResClassId);
+  if (originalNodeTree)
+    ::release_game_resource_ex(originalNodeTree, GeomNodeTreeGameResClassId);
+  originalNodeTree = n;
+}
+
+intptr_t AnimcharBaseComponent::irq(int type, intptr_t p1, intptr_t p2, intptr_t p3, void *arg)
+{
+  AnimcharBaseComponent *ac = (AnimcharBaseComponent *)arg;
+
+  // DEBUG_CTX("irq #%d: 0x%p(%s), 0x%p, 0x%p (time=%.4f)", type, p1, animGraph->getBlendNodeName((IAnimBlendNode*)p1), p2, p3,
+  // get_time_msec()/1000.0);
+  if (type >= GIRQT_FIRST_SERVICE_IRQ)
+  {
+    if (ac->animGraph && ac->animState)
+      ac->animGraph->atIrq(type, (IAnimBlendNode *)p1, *ac->animState);
+  }
+  else if (type == GIRQT_TraceFootStepMultiRay)
+  {
+    if (!AnimCharV20::trace_static_multiray)
+      return GIRQR_NoResponse;
+    AnimCharV20::LegsIkRay *rays = (AnimCharV20::LegsIkRay *)(void *)p1;
+    int count = p2;
+    bool isTraceDown = p3;
+    if (AnimCharV20::trace_static_multiray(make_span(rays, count), isTraceDown, ac->traceContext))
+      return GIRQR_TraceOK;
+  }
+  else if (type == GIRQT_GetMotionMatchingPose)
+  {
+    AnimV20::AnimBlender::TlsContext *tls = (AnimV20::AnimBlender::TlsContext *)(void *)p1;
+    if (ac->motionMatchingController && ac->motionMatchingController->getPose(*tls, ac->animMap))
+      return GIRQR_MotionMatchingPoseApplied;
+    else
+      return GIRQR_NoResponse;
+  }
+  else
+  {
+    // route user irqs to registered handlers
+    if (type < ac->irqHandlers.size())
+      for (auto *handler : ac->irqHandlers[type])
+        handler->irq(type, p1, p2, p3);
+  }
+
+  return GIRQR_NoResponse;
+}
+
+bool AnimcharBaseComponent::updateCharDepScales(float pyOfs, float pxScale, float pyScale, float pzScale, float sScale)
+{
+  if (node0.chanNodeId() == -2 || !animGraph)
+    return false;
+  node0.pOfs = v_make_vec4f(0, pyOfs, 0, 0);
+  node0.pScale_id = v_perm_xyzd(v_make_vec4f(pxScale, pyScale, pzScale, 0.f), node0.pScale_id);
+  node0.sScale = v_splats(sScale);
+  return true;
+}
+bool AnimcharBaseComponent::getCharDepScales(float &pyOfs, float &pxScale, float &pyScale, float &pzScale, float &sScale) const
+{
+  if (node0.chanNodeId() == -2 || !animGraph)
+    return false;
+  pyOfs = v_extract_y(node0.pOfs);
+  pxScale = v_extract_x(node0.pScale_id);
+  pyScale = v_extract_y(node0.pScale_id);
+  pzScale = v_extract_z(node0.pScale_id);
+  sScale = v_extract_x(node0.sScale);
+  return true;
+}

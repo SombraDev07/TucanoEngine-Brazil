@@ -1,0 +1,17 @@
+
+return {
+  logEvent = @(_, __) null
+  logAppsFlyerEvent = @(_, __) null
+  getAppsFlyerUID = @() ""
+  setAppsFlyerCUID = @(_) null
+  setAppsFlyerConsent = @(_,__,___) null
+  setAppsFlyerConsentData = @(_,__,___,____,_____) null
+  startAppsFlyer = @() null
+  getAppsFlyerDeepLink = @() "{}"
+  clearAppsFlyerDeepLink = @() null
+  triggerAppsFlyerDeepLink = @() null
+  setUserEmail = @(_) null
+  enableTCFCollection = @(_) null
+  startAppsFlyerConnector = @() null
+  stopAppsFlyerConnector = @() null
+}

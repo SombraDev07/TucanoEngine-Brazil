@@ -1,0 +1,10 @@
+// Copyright (C) Gaijin Games KFT.  All rights reserved.
+
+#include <supp/tuc_null.h>
+
+extern int __cdecl tucano_memory_real_init(void);
+typedef int(__cdecl *_PIFV)(void);
+
+#define SEG ".CRT$XIB"
+#pragma section(SEG, long, read)
+__declspec(allocate(SEG)) _PIFV __c_tucano_memory_real_init = tucano_memory_real_init;

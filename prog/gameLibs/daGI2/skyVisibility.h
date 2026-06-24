@@ -1,0 +1,68 @@
+// Copyright (C) Gaijin Games KFT.  All rights reserved.
+#pragma once
+
+#include <math/integer/tuc_IPoint3.h>
+#include <generic/tuc_carray.h>
+#include <drv/3d/tuc_driver.h>
+#include <drv/3d/tuc_tex3d.h>
+#include <3d/tuc_resPtr.h>
+#include <shaders/tuc_computeShaders.h>
+#include <render/voxelClip.h>
+
+struct SkyVisibility
+{
+  void init(uint32_t w, uint32_t h, uint32_t clips, float probeSize0, uint32_t frames_to_update_clip, bool repl_to_irradiance);
+  void updatePos(const Point3 &at, bool update_all = false);
+  void setHasSimulatedBounceCascade(uint32_t count) { simulatedBounceCascadesCount = min(count, clipmap.size() - 1); }
+  float get_probe_size(uint32_t i) const { return (1 << i) * probeSize0; }
+  float horizontalSize() const { return get_probe_size(clipmap.size() - 1) * clipW; }
+  // debug
+  void drawDebug(int debug_type = 0);
+  void setReplicateToIrradiance(bool);
+  void setTracingDistances(float max_trace_dist_in_meters, float upscale_intersect_trace_in_probes, float air_trace_dist_scale)
+  {
+    maxTraceDist = max_trace_dist_in_meters;
+    intersectTraceDistProbes = upscale_intersect_trace_in_probes;
+    airTraceDistScale = min(1.f, air_trace_dist_scale);
+  }
+  uint32_t getRequiredTemporalBufferSize() const;
+  void setTemporalBuffer(const ManagedBuf &buf);
+  void afterReset() { resetClipmap(clipmap.size()); }
+  ~SkyVisibility();
+
+protected:
+  void resetClipmap(uint32_t clips);
+  void initClipmap(uint32_t w, uint32_t h, uint32_t clips);
+  void initTemporal(uint32_t frames_to_update_clip);
+  void initVars();
+  void setTraceDist(uint32_t clip_no);
+
+  void initHistory(); // called after reset
+  void updateTemporal(bool recalc_probes);
+  bool updateClip(uint32_t clip_no, const Point3 &world_pos, bool updateLast);
+  void setClipVars(int clip_no, float probe_size) const;
+
+  UniqueTexWithShaderVar dagi_sky_visibility_sph;
+  UniqueTexWithShaderVar dagi_sky_visibility_age;
+  Sbuffer *dagi_sky_visibility_selected_probes = nullptr;
+  UniqueBufWithShaderVar dagi_sky_visibility_probabilities;
+  UniqueBufWithShaderVar dagi_sky_vis_indirect_buffer;
+
+  eastl::unique_ptr<ComputeShaderElement> dagi_sky_visibility_calc_temporal_cs, dagi_sky_visibility_toroidal_movement_interpolate_cs,
+    dagi_sky_visibility_toroidal_movement_trace_cs, dagi_sky_visibility_select_temporal_cs, dagi_sky_visibility_create_indirect_cs,
+    dagi_sky_visibility_clear_temporal_cs, dagi_sky_visibility_toroidal_movement_spatial_filter_split_cs,
+    dagi_sky_visibility_toroidal_movement_spatial_filter_split_apply_cs;
+  uint32_t clipW = 1, clipD = 1;
+
+  dag::Vector<uint32_t> temporalFrames;
+  dag::Vector<VoxelClip> clipmap;
+  uint32_t totalFramesPerClipToUpdate = ~0u, temporalProbesBufferSize = 0, selectedProbesBufferSize = 0;
+
+  bool validHistory = false, supportUnorderedLoad = true, replicateToIrradiance = false;
+  float probeSize0 = 0;
+  float maxTraceDist = 64.f, intersectTraceDistProbes = 6.f, airTraceDistScale = 0.75f;
+  uint32_t simulatedBounceCascadesCount = 0;
+  uint32_t temporalFrame = 0;
+  DynamicShaderHelper drawDebugAllProbes;
+  void setClipmapVars();
+};

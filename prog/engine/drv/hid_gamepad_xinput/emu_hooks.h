@@ -1,0 +1,9 @@
+// Copyright (C) Gaijin Games KFT.  All rights reserved.
+#pragma once
+
+#include <drv/hid/tuc_hiDecl.h>
+
+namespace humaninputxbox360
+{
+extern HumanInput::IGenHidClassDrv *mouse_emu;
+} // namespace humaninputxbox360

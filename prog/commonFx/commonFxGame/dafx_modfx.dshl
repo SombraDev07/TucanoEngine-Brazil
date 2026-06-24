@@ -1,0 +1,73 @@
+include "dafx_helpers.dshl"
+include "dafx_shaders.dshl"
+include "shader_global.dshl"
+include "viewVecVS.dshl"
+
+define_macro_if_not_defined INIT_WATER_FLOWMAP()
+endmacro
+
+define_macro_if_not_defined DAFXEX_USE_WATER_FLOWMAP()
+endmacro
+
+define_macro_if_not_defined DAFXEX_USE_DEPTH_FOR_COLLISION(code)
+endmacro
+
+define_macro_if_not_defined DAFXEX_USE_DEPTH_ABOVE(code)
+endmacro
+
+define_macro_if_not_defined DAFXEX_USE_HMAP(code)
+endmacro
+
+define_macro_if_not_defined DAFXEX_USE_RAIN_MAP(code)
+endmacro
+
+define_macro_if_not_defined DAFXEX_USE_CFD_WIND(code)
+endmacro
+
+INIT_WATER_FLOWMAP()
+
+shader dafx_modfx_emission, dafx_modfx_simulation, dafx_modfx_emission_adv, dafx_modfx_simulation_adv
+{
+  hlsl
+  {
+    #include "dafx_globals.hlsli"
+
+    ##if shader == dafx_modfx_emission_adv || shader == dafx_modfx_simulation_adv
+    #define MODFX_GPU_FEATURES_ENABLED 1
+    ##endif
+  }
+
+  USE_AND_INIT_VIEW_VEC_CS()
+  DAFX_COMPUTE_INIT()
+  DAFXEX_USE_DEPTH_FOR_COLLISION(cs)
+
+  if (shader == dafx_modfx_emission_adv || shader == dafx_modfx_simulation_adv)
+  {
+    DAFXEX_USE_DEPTH_ABOVE(cs)
+    DAFXEX_USE_HMAP(cs)
+    DAFXEX_USE_WATER_FLOWMAP(cs)
+    DAFXEX_USE_RAIN_MAP(cs)
+  }
+
+  DAFXEX_USE_CFD_WIND(cs)
+
+  hlsl(cs)
+  {
+    #include "dafx_def.hlsli"
+    #include "dafx_hlsl_funcs.hlsli"
+    #include "dafx_loaders.hlsli"
+    #include "dafx_packers.hlsli"
+    #include "dafx_random.hlsli"
+    #include "modfx/modfx_decl.hlsli"
+    #include "modfx/modfx.hlsli"
+  }
+
+  if ( shader == dafx_modfx_emission || shader == dafx_modfx_emission_adv )
+  {
+    DAFX_EMISSION_USE()
+  }
+  if ( shader == dafx_modfx_simulation || shader == dafx_modfx_simulation_adv )
+  {
+    DAFX_SIMULATION_USE()
+  }
+}

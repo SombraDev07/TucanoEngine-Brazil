@@ -1,0 +1,184 @@
+include "psh_derivate.dshl"
+include "normaldetail.dshl"
+include "dynamic_opaque_inc.dshl"
+include "mask_layered_inc.dshl"
+include "gbuffer.dshl"
+include "dynamic_destr_disappear_inc.dshl"
+
+shader dynamic_layered
+{
+  NO_DYNSTCODE()
+  DYNAMIC_BLOCK()
+  USE_FLOAT_POS_PACKING()
+  static int num_bones = 0;
+  interval num_bones: no_bones<1, four_bones;
+  if (num_bones != no_bones)
+  {
+    channel color8 tc[4] = extra[0];
+    channel color8 tc[5] = extra[1];
+    hlsl {
+      #define HAS_SKINNING 1
+    }
+  }
+
+  DYNAMIC_DESTR_DISAPPEAR_INIT()
+  INIT_LAYERED_FULL(true)
+  if (dyn_model_render_pass == render_pass_normal)
+  {
+    USE_MICRODETAIL_BASED_WETNESS()
+  }
+  SETUP_CHARACTER_TWO_MICRODETAILS()
+  INIT_PAINT_DETAILS_STATIC()
+  if (paint_details_tex != NULL)
+  {
+    hlsl{
+      #define COLOR_NEEDED 1
+    }
+    if (dyn_model_render_pass == render_pass_normal)
+    {
+      (vs) {
+        paint_palette_row_index@f2 = (paint_details.w, palette_index, 0, 0);
+      }
+      USE_PAINT_DETAILS()
+    }
+  }
+
+  INIT_OPTIONAL_SKINNING()
+
+  hlsl(vs) {
+    struct VsInput
+    {
+      float3 pos                  : POSITION;
+      float4 normal               : NORMAL;
+      ##if (dyn_model_render_pass != render_to_depth)
+        int2 uv0                    : TEXCOORD0;
+        int2 uv1                    : TEXCOORD1;
+        int2 uv2                    : TEXCOORD2;
+      ##endif
+      INIT_BONES_VSINPUT(TEXCOORD4, TEXCOORD5)
+    };
+  }
+
+  hlsl {
+    struct VsOutput
+    {
+      PRECISE VS_OUT_POSITION(pos)
+      ##if (dyn_model_render_pass != render_to_depth)
+        float4 normal_transparency  : TEXCOORD0;
+        float4 uv0mask              : TEXCOORD1;
+        float4 uv_detail            : TEXCOORD2;
+        float4 uv12                 : TEXCOORD3;
+        float4 pointToEye           : TEXCOORD4;
+        #if COLOR_NEEDED
+          nointerpolation float3 colorMul : TEXCOORD5;
+        #endif
+      ##endif
+      #if DYNAMIC_DESTR_DISAPPEAR_ENABLED
+        float4 destr_params         : TEXCOORD6;
+      #endif
+    };
+  }
+  OPTIONAL_SKINNING_SHADER()
+  USE_INITIAL_TM_HASHVAL(vs)
+  LAYERED_VS_FUNCTIONS()
+  if (dyn_model_render_pass == render_pass_normal)
+  {
+    USE_MOTION_VECTORS()
+    USE_MOTION_VEC_ENCODE(ps)
+  }
+  USE_UNPACK_UNIT_VECTOR_VS()
+  DYNAMIC_DESTR_DISAPPEAR_USE()
+  hlsl(vs) {
+    VsOutput simple_vs(VsInput input HW_USE_INSTANCE_ID)
+    {
+      VsOutput output;
+      // unpack positions using dynmodel bbox
+      input.pos.xyz = unpack_pos(input.pos);
+
+      // Skinning.
+
+      float3 eyeToPoint;
+      float3 worldDu;
+      float3 worldDv;
+      float3 worldNormal;
+      ##if dyn_model_render_pass == render_pass_normal
+        float3 localNormal = unpack_unit_vector(input.normal.rgb);
+      ##else
+        float3 localNormal = 1;
+      ##endif
+
+      float3 localDu = float3(1,0,0), localDv = float3(1,0,0);
+      instance_skinning(
+        input,
+        input.pos,
+        localNormal,
+        localDu,
+        localDv,
+        eyeToPoint,
+        output.pos,
+        worldNormal,
+        worldDu,
+        worldDv);
+
+      float opacity = 1;
+      ##if dyn_model_render_pass == render_pass_normal
+        #ifdef MOTION_VECTORS_ENABLED
+          output.out_pos_prev = get_prevframe_output_pos(input, input.pos);
+          output.out_pos = output.pos;
+        #endif
+      ##endif
+
+      ##if (dyn_model_render_pass != render_to_depth)
+        output.uv0mask.xy = input.uv0 * (1. / 4096.0);
+        output.uv12 = float4(input.uv1, input.uv2)  * (1. / 4096.0);
+
+        //random for detail & mask uv's
+
+
+        output.uv0mask.zw = output.uv12.xy * get_maskTile__detail2Scroll().xy;
+        output.uv_detail = output.uv12.zwzw * get_detailTile();
+
+        output.pointToEye.xyz = -eyeToPoint;
+        output.pointToEye.w = 0.0;
+        float4 initialTm0, initialTm1, initialTm2;
+        get_initial_tm(initialTm0, initialTm1, initialTm2);
+        float3 initInstancePos = float3(initialTm0.w, initialTm1.w, initialTm2.w);
+        layered_transform_uvs_with_random_offset(output, initInstancePos, output.uv0mask.zw, output.uv_detail, output.pointToEye.w);
+        apply_atlas_transform(initInstancePos, output.uv12.xy);
+        output.normal_transparency.xyz = normalize(worldNormal.xyz);
+        output.normal_transparency.w = opacity;
+
+        ##if (dyn_model_render_pass == render_pass_normal)
+          #if COLOR_NEEDED
+            output.colorMul = getColorMul(GET_PER_INSTANCE_HASHVAL);
+          #endif
+        ##endif
+      ##endif
+      return output;
+    }
+  }
+
+  if (is_triangle_size_debug)
+  {
+    DYNAMIC_TRIANGLE_SIZE_DEBUG_PS()
+  }
+  else if (dyn_model_render_pass != render_pass_normal)
+  {
+    compile("ps_null", "dynamic_render_depth_black_ps");
+  }
+  else
+  {
+    WRITE_GBUFFER()
+    USE_CHARACTER_TWO_MICRODETAILS()
+
+    USE_LAYERED_PS(true)
+    (ps) {
+      mask_tex@staticSmp = mask_tex;
+      paint_details@f3 = paint_details;
+    }
+    USE_NORMAL_DETAIL()
+    LAYERED_PS(dyn_model_render_pass == render_pass_normal)
+    compile("target_ps", "simple_ps");
+  }
+  compile("target_vs", "simple_vs");
+}

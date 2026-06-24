@@ -1,0 +1,32 @@
+Root            ?= ../../../.. ;
+Location        = prog/gameLibs/iso8601Time/tests ;
+ConsoleExe      = yes ;
+TargetType      = exe ;
+Target          = tests ;
+AddIncludes     =
+  $(Root)/prog/3rdPartyLibs/unittest-cpp
+  $(Root)/prog/engine/tucanoInclude
+  $(Root)/prog/gameLibs/publicInclude
+;
+
+OutDir          = $(Root)/$(Location) ;
+
+include $(Root)/prog/_jBuild/defaults.jam ;
+
+Sources =
+  main.cpp
+;
+
+UseProgLibs +=
+  engine/memory
+  engine/kernel
+  engine/osApiWrappers
+  engine/baseUtil
+  engine/math
+  engine/perfMon/daProfilerStub
+
+  3rdPartyLibs/unittest-cpp
+  gameLibs/iso8601Time
+;
+
+include $(Root)/prog/_jBuild/build.jam ;

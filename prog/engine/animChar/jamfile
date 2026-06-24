@@ -1,0 +1,38 @@
+Root    ?= ../../.. ;
+Location = prog/engine/animChar ;
+StrictCompile = yes ;
+
+TargetType  = lib ;
+Target      = engine/animChar.lib ;
+
+include $(Root)/prog/_jBuild/defaults.jam ;
+
+Sources =
+  animCharacter2.cpp
+  animCharBase.cpp
+  animCharRend.cpp
+  animate2ndPass.cpp
+;
+
+UseProgLibs =
+  engine/anim
+  engine/phys/fastPhys
+;
+
+AddIncludes =
+  $(Root)/prog/engine/sharedInclude
+  $(Root)/prog/3rdPartyLibs/acl/includes
+;
+
+if $(PlatformSpec) = clang
+{
+  CPPopt += -Wno-undefined-bool-conversion ;
+}
+
+if $(tucanoAnim_MEASURE_PERF) {
+  local suf = ~pm$(tucanoAnim_MEASURE_PERF) ;  if $(tucanoAnim_MEASURE_PERF_FRAMES) { suf = $(suf)-$(tucanoAnim_MEASURE_PERF_FRAMES) ; }
+  Target = $(Target:S=)$(suf).lib ;
+  CPPopt += -DMEASURE_PERF=$(tucanoAnim_MEASURE_PERF) -DMEASURE_PERF_FRAMES=$(tucanoAnim_MEASURE_PERF_FRAMES) ;
+}
+
+include $(Root)/prog/_jBuild/build.jam ;

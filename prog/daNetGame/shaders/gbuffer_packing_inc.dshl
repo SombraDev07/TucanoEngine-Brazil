@@ -1,0 +1,14 @@
+macro USE_GBUFFER_PACK_UNPACK(code)
+hlsl(code) {
+  #include <hsv_rgb_conversion.hlsl>
+  #include <pixelPacking/ColorSpaceUtility.hlsl>
+
+  ##if in_editor_assume == yes
+    #define GBUFFER_IN_EDITOR 1
+  ##else
+    #define GBUFFER_IN_EDITOR 0
+  ##endif
+
+  #include <gbuffer_packing_inc_DNG.hlsl>
+}
+endmacro

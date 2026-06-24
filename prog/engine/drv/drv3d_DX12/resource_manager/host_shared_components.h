@@ -1,0 +1,1382 @@
+// Copyright (C) Gaijin Games KFT.  All rights reserved.
+#pragma once
+
+#include "basic_buffer.h"
+#include "esram_components.h"
+#include <constants.h>
+#include <container_mutex_wrapper.h>
+#include <d3d12_error_handling.h>
+#include <driver.h>
+#include <host_device_shared_memory_region.h>
+#include <resource_memory.h>
+
+#include <supp/tuc_comPtr.h>
+
+namespace drv3d_dx12::resource_manager
+{
+class FramePushRingMemoryProvider : public ESRamPageMappingProvider
+{
+  using BaseType = ESRamPageMappingProvider;
+
+protected:
+  using HostDeviceSharedMemoryRegionAllocationResult = dag::Expected<HostDeviceSharedMemoryRegion, MemoryAllocationError>;
+
+  struct CompletedFrameExecutionInfo : BaseType::CompletedFrameExecutionInfo
+  {
+    uint32_t historyIndex;
+  };
+
+  struct PushRingMemoryState
+  {
+    using HeapType = FramePushRingMemoryProvider;
+
+    // using a ring of 16 MiBytes avoids basically any resizes
+    constexpr static uint32_t min_ring_size = 16 * 1024 * 1024;
+
+    struct RingSegment
+    {
+      ComPtr<ID3D12Resource> buffer;
+      ResourceMemoryLocationWithGPUAndCPUAddress baseLocation;
+      uint64_t bufferSize = 0;
+      // Offset where we allocate next chunk from
+      uint32_t allocationOffset = 0;
+      // Total allocated, bufferSize - allocationSize yields free memory
+      uint32_t allocationSize = 0;
+      // Allocation size since last snapshot
+      uint32_t currentAllocation = 0;
+      // Copy of currentAllocation before it was set to 0, used for telemetry
+      uint32_t lastAllocation = 0;
+      // number of times we have seen it unused
+      uint32_t timeSinceUnused = 0;
+      // coincides with latched frame index
+      uint32_t allocationHistory[FRAME_FRAME_BACKLOG_LENGTH] = {};
+
+      ID3D12Resource *getResourcePtr() const { return buffer.Get(); }
+      D3D12_GPU_VIRTUAL_ADDRESS getGPUPointer() const { return baseLocation.gpuAddress; }
+      uint8_t *getCPUPointer() const { return baseLocation.cpuAddress; }
+      uint64_t getBufferMemorySize() const { return bufferSize; }
+
+      explicit operator bool() const { return static_cast<bool>(buffer); }
+
+      HostDeviceSharedMemoryRegion allocate(uint32_t size, uint32_t alignment)
+      {
+        HostDeviceSharedMemoryRegion result;
+
+        auto allocationBegin = align_value(allocationOffset, alignment);
+        auto allocationEnd = allocationBegin + size;
+
+        auto freeMemory = bufferSize - allocationSize;
+        auto freeBegin = allocationOffset;
+        auto freeEnd = freeBegin + freeMemory;
+
+        // wants to allocate more than we have free
+        if (allocationEnd > freeEnd)
+        {
+          return result;
+        }
+
+        uint32_t newAllocationSize;
+        if (allocationEnd > bufferSize)
+        {
+          const uint32_t extra = bufferSize - freeBegin;
+          // we have to wrap
+          allocationBegin = 0;
+          allocationEnd = size;
+          freeEnd -= bufferSize;
+
+          // check free space again after wrap
+          if (allocationEnd > freeEnd)
+          {
+            return result;
+          }
+
+          newAllocationSize = extra + size;
+        }
+        else
+        {
+          newAllocationSize = allocationEnd - allocationOffset;
+        }
+
+        result.buffer = buffer.Get();
+        result.memoryLocation = baseLocation + allocationBegin;
+        result.range = ValueRange<uint64_t>{allocationBegin, allocationEnd};
+
+        allocationOffset = allocationEnd;
+        allocationSize += newAllocationSize;
+        currentAllocation += newAllocationSize;
+
+        result.source = HostDeviceSharedMemoryRegion::Source::PUSH_RING;
+        return result;
+      }
+
+      void finishRecording(uint32_t history_index)
+      {
+        timeSinceUnused = allocationSize > 0 ? 0 : (timeSinceUnused + 1);
+        allocationHistory[history_index] = currentAllocation;
+        lastAllocation = currentAllocation;
+        currentAllocation = 0;
+      }
+
+      void finishExecution(uint32_t history_index)
+      {
+        allocationSize -= allocationHistory[history_index];
+        allocationHistory[history_index] = 0;
+      }
+
+      bool canBeRemoved() const { return 0 == allocationSize; }
+
+      void reset()
+      {
+        buffer.Reset();
+        baseLocation = {};
+        bufferSize = 0;
+      }
+    };
+
+    // Single ring buffer, allocated during setup.
+    // When the ring can not provide memory, the caller falls back to temporary upload memory.
+    RingSegment segment;
+
+    void finishRecording(uint32_t history_index)
+    {
+      G_ASSERT(history_index < FRAME_FRAME_BACKLOG_LENGTH);
+      segment.finishRecording(history_index);
+    }
+
+    void finishExecution(uint32_t history_index)
+    {
+      G_ASSERT(history_index < FRAME_FRAME_BACKLOG_LENGTH);
+      segment.finishExecution(history_index);
+    }
+
+    bool create(HeapType *heap, ID3D12Device *device, uint32_t size)
+    {
+      segment = {};
+#if _TARGET_PC_WIN
+      auto memoryProperties = heap->getPushHeapProperties();
+      const auto &fs = heap->getFeatureSet();
+
+      const D3D12_HEAP_PROPERTIES heapProperties = {
+        .Type = memoryProperties.getHeapType(),
+        .CPUPageProperty = memoryProperties.getCpuPageProperty(fs),
+        .MemoryPoolPreference = memoryProperties.getMemoryPool(fs),
+        .CreationNodeMask = 0,
+        .VisibleNodeMask = 0,
+      };
+#else
+      const D3D12_HEAP_PROPERTIES heapProperties = {
+        .Type = D3D12_HEAP_TYPE_UPLOAD,
+        .CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+        .MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN,
+        .CreationNodeMask = 0,
+        .VisibleNodeMask = 0,
+      };
+#endif
+
+      const auto initialState = HeapType::propertiesToInitialState(D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_NONE,
+        DeviceMemoryClass::PUSH_RING_BUFFER);
+
+      const D3D12_RESOURCE_DESC desc = {
+        .Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
+        .Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT,
+        .Width = align_value(size, min_ring_size),
+        .Height = 1,
+        .DepthOrArraySize = 1,
+        .MipLevels = 1,
+        .Format = DXGI_FORMAT_UNKNOWN,
+        .SampleDesc = {.Count = 1, .Quality = 0},
+        .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        .Flags = D3D12_RESOURCE_FLAG_NONE,
+      };
+
+      if (!DX12_CHECK_OK(device->CreateCommittedResource(&heapProperties, D3D12_HEAP_FLAG_NONE, &desc, initialState, nullptr,
+            COM_ARGS(&segment.buffer))))
+      {
+        return false;
+      }
+
+      segment.bufferSize = desc.Width;
+      segment.baseLocation.gpuAddress = segment.buffer->GetGPUVirtualAddress();
+
+      D3D12_RANGE emptyRange{};
+      uint8_t *mappedPtr = nullptr;
+      segment.buffer->Map(0, &emptyRange, reinterpret_cast<void **>(&mappedPtr));
+      segment.baseLocation.cpuAddress = mappedPtr;
+
+      heap->recordConstantRingAllocated(desc.Width);
+
+      return true;
+    }
+
+    HostDeviceSharedMemoryRegion allocate(uint32_t size, uint32_t alignment) { return segment.allocate(size, alignment); }
+
+    size_t currentMemorySize() const { return segment.getBufferMemorySize(); }
+
+    void shutdown(HeapType *heap)
+    {
+      heap->recordConstantRingFreed(segment.getBufferMemorySize());
+      segment.reset();
+    }
+  };
+
+  using PushRingMemoryStateWrapper = ContainerMutexWrapper<PushRingMemoryState, OSSpinlock>;
+  PushRingMemoryStateWrapper pushRing;
+
+
+  void setup(const SetupInfo &info)
+  {
+    BaseType::setup(info);
+    auto result = pushRing.access()->create(this, info.device, PushRingMemoryState::min_ring_size);
+    if (!result)
+    {
+      DAG_FATAL("DX12: Initial allocation for push ring buffer failed!");
+    }
+  }
+
+  void preRecovery()
+  {
+    pushRing.access()->shutdown(this);
+    BaseType::preRecovery();
+  }
+
+  void shutdown()
+  {
+    pushRing.access()->shutdown(this);
+    BaseType::shutdown();
+  }
+
+  struct CompletedFrameRecordingInfo : BaseType::CompletedFrameRecordingInfo
+  {
+    uint32_t historyIndex;
+  };
+
+public:
+  HostDeviceSharedMemoryRegion allocatePushMemory(DXGIAdapter *adapter, Device &device, uint32_t size, uint32_t alignment);
+
+  ResourceHeapProperties getPushHeapProperties()
+  {
+    return getProperties(D3D12_RESOURCE_FLAG_NONE, DeviceMemoryClass::PUSH_RING_BUFFER, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
+  }
+
+  void completeFrameRecording(const CompletedFrameRecordingInfo &info)
+  {
+    BaseType::completeFrameRecording(info);
+    pushRing.access()->finishRecording(info.historyIndex);
+  }
+
+  void completeFrameExecution(const CompletedFrameExecutionInfo &info, PendingForCompletedFrameData &data)
+  {
+    BaseType::completeFrameExecution(info, data);
+    pushRing.access()->finishExecution(info.historyIndex);
+  }
+
+  size_t getFramePushRingMemorySize() { return pushRing.access()->currentMemorySize(); }
+
+  void freeHostDeviceSharedMemoryRegionOnFrameCompletion(HostDeviceSharedMemoryRegion mem)
+  {
+    G_ASSERT(HostDeviceSharedMemoryRegion::Source::PUSH_RING == mem.source);
+    G_UNUSED(mem);
+  }
+};
+
+class TemporaryMemoryBase : public FramePushRingMemoryProvider
+{
+  using BaseType = FramePushRingMemoryProvider;
+
+protected:
+  template <typename T>
+  struct TemporaryMemoryState : T
+  {
+    using HeapType = typename T::HeapType;
+    static constexpr DeviceMemoryClass memory_class = T::memory_class;
+
+    struct Buffer : BasicBuffer
+    {
+      uint32_t fillSize = 0;
+      uint32_t allocations = 0;
+    };
+    Buffer currentBuffer;
+    Buffer standbyBuffer;
+    size_t nextBufferSize = T::min_buffer_size;
+    size_t currentBufferUse = 0;
+    size_t nextBufferSizeShrinkThreshold = T::min_buffer_size;
+    uint32_t timesSinceUse = 0;
+
+    dag::Vector<Buffer> buffers;
+    dag::Vector<Buffer> deletedBuffers;
+
+    HostDeviceSharedMemoryRegionAllocationResult allocate(HeapType *heap, DXGIAdapter *adapter, ID3D12Device *device, size_t size,
+      size_t alignment)
+    {
+      HostDeviceSharedMemoryRegion result;
+      size_t offset = (currentBuffer.fillSize + alignment - 1) & ~(alignment - 1);
+      if (!currentBuffer || (offset + size > currentBuffer.getBufferMemorySize()))
+      {
+        if (currentBuffer)
+        {
+          if (currentBuffer.allocations)
+          {
+            buffers.push_back(eastl::move(currentBuffer));
+            currentBuffer.setBufferMemory({});
+          }
+          else
+          {
+            T::onSegmentRemove(heap, currentBuffer.getBufferMemorySize());
+            currentBuffer.reset(heap, true);
+          }
+        }
+
+        if (standbyBuffer && standbyBuffer.getBufferMemorySize() >= size)
+        {
+          currentBuffer = eastl::move(standbyBuffer);
+          standbyBuffer.setBufferMemory({});
+        }
+        else
+        {
+          if (standbyBuffer)
+          {
+            T::onSegmentRemove(heap, standbyBuffer.getBufferMemorySize());
+            standbyBuffer.reset(heap, true);
+          }
+          currentBuffer.setBufferMemory({});
+
+          D3D12_RESOURCE_DESC desc;
+          desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+          desc.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+          desc.Width = max(nextBufferSize, align_value<size_t>(size, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT));
+          desc.Height = 1;
+          desc.DepthOrArraySize = 1;
+          desc.MipLevels = 1;
+          desc.Format = DXGI_FORMAT_UNKNOWN;
+          desc.SampleDesc.Count = 1;
+          desc.SampleDesc.Quality = 0;
+          desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+          desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+
+          D3D12_RESOURCE_ALLOCATION_INFO allocInfo;
+          allocInfo.SizeInBytes = desc.Width;
+          allocInfo.Alignment = desc.Alignment;
+
+          auto initialState = heap->propertiesToInitialState(D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_NONE, memory_class);
+
+          auto memoryProperties = heap->getProperties(D3D12_RESOURCE_FLAG_NONE, memory_class, allocInfo.Alignment);
+
+          auto allocationResult = heap->allocate(adapter, device, memoryProperties, allocInfo, {});
+          if (!allocationResult.has_value())
+          {
+            return dag::Unexpected{allocationResult.error()};
+          }
+
+          auto &allocation = allocationResult.value();
+
+          HRESULT errorCode = currentBuffer.create(device, desc, allocation, initialState, true);
+          if (DX12_CHECK_FAIL(errorCode))
+          {
+            heap->free(allocation);
+            // TODO: This is not 100% correct, as the allocation for the pool went through but for some
+            // reason the object creation failed, probably should implement something for this properly.
+            // For other objects, like textures we are not reporting any oom error when the object
+            // create did fail.
+            return dag::Unexpected{heap->makeMemoryAllocationError(errorCode, desc.Width, memoryProperties)};
+          }
+
+          T::onSegmentAdd(heap, currentBuffer.getResourcePtr(), currentBuffer.getBufferMemory());
+        }
+        currentBuffer.fillSize = 0;
+        currentBuffer.allocations = 0;
+        offset = 0;
+      }
+      result.buffer = currentBuffer.getResourcePtr();
+      result.memoryLocation = static_cast<ResourceMemoryLocationWithGPUAndCPUAddress>(currentBuffer.getBufferMemory()) + offset;
+      auto oldFill = currentBuffer.fillSize;
+      currentBuffer.fillSize = offset + size;
+      currentBuffer.allocations++;
+      currentBufferUse += currentBuffer.fillSize - oldFill;
+      G_ASSERT(result.cpuPointer());
+      G_ASSERT(result.buffer);
+      result.range = make_value_range<uint64_t>(offset, size);
+      return result;
+    }
+
+    void trim(HeapType *heap)
+    {
+      if (standbyBuffer)
+      {
+        T::onSegmentRemove(heap, standbyBuffer.getBufferMemorySize());
+      }
+      standbyBuffer.reset(heap, true);
+    }
+
+    void trimNoLock(HeapType *heap)
+    {
+      if (standbyBuffer)
+      {
+        T::onSegmentRemove(heap, standbyBuffer.getBufferMemorySize());
+      }
+      standbyBuffer.reset(heap, false);
+    }
+
+    bool shouldSwapStandbyBuffer(Buffer &other)
+    {
+      if (!standbyBuffer)
+      {
+        return true;
+      }
+      if (other.getBufferMemorySize() < nextBufferSize)
+      {
+        return false;
+      }
+      if (other.getBufferMemorySize() > nextBufferSize * 2)
+      {
+        return false;
+      }
+      return standbyBuffer.getBufferMemorySize() < other.getBufferMemorySize();
+    }
+
+    template <typename Handler>
+    static bool free(HeapType *heap, dag::Vector<Buffer> &buffer_set, ID3D12Resource *ref, Handler temp_swap_handler)
+    {
+      auto iter = eastl::find_if(begin(buffer_set), end(buffer_set),
+        [ref](const auto &buf) //
+        { return ref == buf.getResourcePtr(); });
+      if (iter == end(buffer_set))
+      {
+        return false;
+      }
+      if (0 == --iter->allocations)
+      {
+        if (!temp_swap_handler(*iter))
+        {
+          T::onSegmentRemove(heap, iter->getBufferMemorySize());
+          iter->reset(heap, true);
+        }
+        *iter = eastl::move(buffer_set.back());
+        buffer_set.pop_back();
+      }
+      return true;
+    }
+
+    void free(HeapType *heap, ID3D12Resource *ref)
+    {
+      if (ref == currentBuffer.getResourcePtr())
+      {
+        if (!--currentBuffer.allocations)
+        {
+          currentBuffer.fillSize = 0;
+        }
+        return;
+      }
+
+      if (free(heap, buffers, ref, [this, heap](auto &buffer) {
+            if (!shouldSwapStandbyBuffer(buffer))
+            {
+              return false;
+            }
+            if (standbyBuffer)
+            {
+              T::onSegmentRemove(heap, standbyBuffer.getBufferMemorySize());
+            }
+            standbyBuffer.reset(heap, true);
+            standbyBuffer = eastl::move(buffer);
+            standbyBuffer.fillSize = 0;
+            return true;
+          }))
+      {
+        return;
+      }
+
+      if (free(heap, deletedBuffers, ref, [](auto &) { return false; }))
+      {
+        return;
+      }
+
+      G_ASSERTF(false, "DX12: Tried to free temp ref %p, but no matching buffer was found", ref);
+    }
+
+    void free(HeapType *heap, const dag::Vector<ID3D12Resource *> &list)
+    {
+      for (auto ref : list)
+      {
+        free(heap, ref);
+      }
+    }
+
+    void completeFrameRecording(HeapType *heap)
+    {
+      // keep size aligned to min alignment
+      nextBufferSize = max(align_value<size_t>(currentBufferUse, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT),
+        max(T::min_buffer_size, nextBufferSize));
+
+      if (nextBufferSize > nextBufferSizeShrinkThreshold && currentBufferUse < nextBufferSize / 2)
+      {
+        nextBufferSize /= 2;
+      }
+
+      currentBufferUse = 0;
+      if (!currentBuffer.allocations)
+      {
+        if (++timesSinceUse > T::drop_timeout)
+        {
+          if (standbyBuffer)
+          {
+            T::onSegmentRemove(heap, standbyBuffer.getBufferMemorySize());
+            standbyBuffer.reset(heap, true);
+          }
+          else if (currentBuffer)
+          {
+            T::onSegmentRemove(heap, currentBuffer.getBufferMemorySize());
+            currentBuffer.reset(heap, true);
+          }
+          timesSinceUse = 0;
+        }
+      }
+      else
+        timesSinceUse = 0;
+    }
+
+    size_t currentMemorySize() const
+    {
+      return eastl::accumulate(begin(buffers), end(buffers), currentBuffer.getBufferMemorySize() + standbyBuffer.getBufferMemorySize(),
+        [](size_t value, auto &buffer) { return value + buffer.getBufferMemorySize(); });
+    }
+
+    void shutdown(HeapType *heap)
+    {
+      for (auto &buf : buffers)
+      {
+        buf.reset(heap, true);
+      }
+      buffers.clear();
+      for (auto &buf : deletedBuffers)
+      {
+        logdbg("DX12: TemporaryMemoryState::shutdown: A deleted buffer was still alive during "
+               "shutdown, %p with %u refs",
+          buf.getResourcePtr(), buf.allocations);
+        buf.reset(heap, true);
+      }
+      deletedBuffers.clear();
+      standbyBuffer.reset(heap, true);
+      currentBuffer.reset(heap, true);
+      currentBuffer.fillSize = 0;
+      currentBuffer.allocations = 0;
+
+      currentBufferUse = 0;
+    }
+
+    bool tryMoveStandbyBuffer(HeapType *heap, DXGIAdapter *adapter, ID3D12Device *device, ID3D12Resource *buffer,
+      AllocationFlags allocation_flags)
+    {
+      if (standbyBuffer.getResourcePtr() != buffer)
+      {
+        return false;
+      }
+
+      D3D12_RESOURCE_DESC desc;
+      desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+      desc.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+      desc.Width = standbyBuffer.getBufferMemorySize();
+      desc.Height = 1;
+      desc.DepthOrArraySize = 1;
+      desc.MipLevels = 1;
+      desc.Format = DXGI_FORMAT_UNKNOWN;
+      desc.SampleDesc.Count = 1;
+      desc.SampleDesc.Quality = 0;
+      desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+      desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+
+      D3D12_RESOURCE_ALLOCATION_INFO allocInfo;
+      allocInfo.SizeInBytes = desc.Width;
+      allocInfo.Alignment = desc.Alignment;
+
+      auto initialState = heap->propertiesToInitialState(D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_NONE, memory_class);
+
+      auto memoryProperties = heap->getProperties(D3D12_RESOURCE_FLAG_NONE, memory_class, allocInfo.Alignment);
+      auto allocationResult = heap->allocate(adapter, device, memoryProperties, allocInfo, allocation_flags);
+      if (!allocationResult.has_value())
+      {
+        return false;
+      }
+
+      auto &allocation = allocationResult.value();
+
+      Buffer newStandbyBuffer;
+      const auto errorCode = newStandbyBuffer.create(device, desc, allocation, initialState, true);
+      if (DX12_CHECK_FAIL(errorCode))
+      {
+        heap->free(allocation);
+        return false;
+      }
+
+      T::onSegmentRemove(heap, standbyBuffer.getBufferMemorySize());
+      standbyBuffer.reset(heap, true);
+
+      standbyBuffer = newStandbyBuffer;
+      T::onSegmentAdd(heap, standbyBuffer.getResourcePtr(), standbyBuffer.getBufferMemory());
+      return true;
+    }
+
+    eastl::pair<D3D12_RESOURCE_DESC, D3D12_RESOURCE_ALLOCATION_INFO> calculate_temp_buffer_desc_alloc_info(uint64_t size)
+    {
+      D3D12_RESOURCE_DESC desc;
+      desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+      desc.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+      desc.Width = size;
+      desc.Height = 1;
+      desc.DepthOrArraySize = 1;
+      desc.MipLevels = 1;
+      desc.Format = DXGI_FORMAT_UNKNOWN;
+      desc.SampleDesc.Count = 1;
+      desc.SampleDesc.Quality = 0;
+      desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+      desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+
+      D3D12_RESOURCE_ALLOCATION_INFO allocInfo;
+      allocInfo.SizeInBytes = desc.Width;
+      allocInfo.Alignment = desc.Alignment;
+
+      return {desc, allocInfo};
+    }
+
+    bool tryMoveBuffer(HeapType *heap, DXGIAdapter *adapter, ID3D12Device *device, Buffer &buffer, AllocationFlags allocation_flags)
+    {
+      auto [desc, allocInfo] = calculate_temp_buffer_desc_alloc_info(buffer.getBufferMemorySize());
+
+      auto initialState = heap->propertiesToInitialState(D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_NONE, memory_class);
+
+      auto memoryProperties = heap->getProperties(D3D12_RESOURCE_FLAG_NONE, memory_class, allocInfo.Alignment);
+
+      auto allocationResult = heap->allocate(adapter, device, memoryProperties, allocInfo, allocation_flags);
+      if (!allocationResult.has_value())
+      {
+        return false;
+      }
+
+      auto &allocation = allocationResult.value();
+
+      Buffer newBuffer;
+      const auto errorCode = newBuffer.create(device, desc, allocation, initialState, true);
+      if (DX12_CHECK_FAIL(errorCode))
+      {
+        heap->free(allocation);
+        return false;
+      }
+
+      if (buffer.allocations > 0)
+      {
+        deletedBuffers.push_back(eastl::move(buffer));
+      }
+      else
+      {
+        T::onSegmentRemove(heap, buffer.getBufferMemorySize());
+        buffer.reset(heap, true);
+      }
+
+      buffer = eastl::move(newBuffer);
+
+      T::onSegmentAdd(heap, buffer.getResourcePtr(), buffer.getBufferMemory());
+      return true;
+    }
+
+    bool tryMoveBufferToLocation(HeapType *heap, ID3D12Device *device, Buffer &buffer, HeapID heap_id, uint32_t free_range_index)
+    {
+      auto memory = buffer.getBufferMemory();
+      heap->freeNoLock(memory, false);
+      memory.heap = {}; // reset heap ptr to avoid double free
+      buffer.setBufferMemory(memory);
+
+      auto [desc, allocInfo] = calculate_temp_buffer_desc_alloc_info(buffer.getBufferMemorySize());
+      auto allocation = heap->allocateMemoryInPlace(heap_id, free_range_index, allocInfo);
+      if (!allocation)
+      {
+        return false;
+      }
+
+      auto initialState = heap->propertiesToInitialState(D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_NONE, memory_class);
+      Buffer newBuffer;
+      const auto errorCode = newBuffer.create(device, desc, allocation, initialState, true);
+      if (DX12_CHECK_FAIL(errorCode))
+      {
+        heap->freeNoLock(allocation, false);
+        return false;
+      }
+
+      if (buffer.allocations > 0)
+      {
+        deletedBuffers.push_back(eastl::move(buffer));
+      }
+      else
+      {
+        T::onSegmentRemove(heap, buffer.getBufferMemorySize());
+        buffer.reset(heap, false);
+      }
+
+      buffer = eastl::move(newBuffer);
+
+      T::onSegmentAddNoLock(heap, buffer.getResourcePtr(), buffer.getBufferMemory());
+      return true;
+    }
+
+    bool tryMoveBuffer(HeapType *heap, DXGIAdapter *adapter, ID3D12Device *device, ID3D12Resource *buffer,
+      AllocationFlags allocation_flags)
+    {
+      if (currentBuffer.getResourcePtr() == buffer)
+      {
+        return tryMoveBuffer(heap, adapter, device, currentBuffer, allocation_flags);
+      }
+      auto ref = eastl::find_if(begin(buffers), end(buffers),
+        [buffer](auto &buf) //
+        { return buffer == buf.getResourcePtr(); });
+      if (ref == end(buffers))
+      {
+        return false;
+      }
+      return tryMoveBuffer(heap, adapter, device, *ref, allocation_flags);
+    }
+
+    bool tryMoveBufferToLocation(HeapType *heap, ID3D12Device *device, ID3D12Resource *buffer, HeapID heap_id,
+      uint32_t free_range_index)
+    {
+      if (currentBuffer.getResourcePtr() == buffer)
+      {
+        return tryMoveBufferToLocation(heap, device, currentBuffer, heap_id, free_range_index);
+      }
+      auto ref = eastl::find_if(begin(buffers), end(buffers),
+        [buffer](auto &buf) //
+        { return buffer == buf.getResourcePtr(); });
+      if (ref == end(buffers))
+      {
+        return false;
+      }
+      return tryMoveBufferToLocation(heap, device, *ref, heap_id, free_range_index);
+    }
+
+    // This checks if any buffer has still some allocations outstanding to be freed
+    bool isAllFree() const
+    {
+      // This intentionally has no short cuts to report all buffers that are still used
+      bool anySeen = false;
+      if (currentBuffer.allocations > 0)
+      {
+        logdbg("DX12: Buffer %p has still %u allocations...", currentBuffer.getResourcePtr(), currentBuffer.allocations);
+        anySeen = true;
+      }
+      // Scan all pending buffers and see if any of them has still some allocations pending.
+      for (auto &buffer : buffers)
+      {
+        if (buffer.allocations > 0)
+        {
+          logdbg("DX12: Buffer %p has still %u allocations...", buffer.getResourcePtr(), buffer.allocations);
+          anySeen = true;
+        }
+      }
+      return !anySeen;
+    }
+  };
+};
+
+class TemporaryUploadMemoryProvider : public TemporaryMemoryBase
+{
+  using BaseType = TemporaryMemoryBase;
+
+protected:
+  struct PendingForCompletedFrameData : BaseType::PendingForCompletedFrameData
+  {
+    dag::Vector<ID3D12Resource *> uploadBufferRefs;
+    uint32_t uploadBufferUsage = 0;
+    uint32_t tempUsage = 0;
+  };
+
+  struct TemporaryUploadMemoryImeplementation
+  {
+    // never have less than one mibyte
+    static constexpr size_t min_buffer_size = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT * 16;
+    static constexpr uint32_t drop_timeout = FRAME_FRAME_BACKLOG_LENGTH * 256;
+    static constexpr DeviceMemoryClass memory_class = DeviceMemoryClass::TEMPORARY_UPLOAD_BUFFER;
+
+    using HeapType = TemporaryUploadMemoryProvider;
+
+    static void onSegmentAdd(HeapType *heap, ID3D12Resource *buffer, ResourceMemory mem)
+    {
+      heap->updateMemoryRangeUse(mem, TempUploadBufferReference{buffer});
+      heap->recordTempBufferAllocated(mem.size());
+    }
+    static void onSegmentAddNoLock(HeapType *heap, ID3D12Resource *buffer, ResourceMemory mem)
+    {
+      heap->updateMemoryRangeUseNoLock(mem, TempUploadBufferReference{buffer});
+      heap->recordTempBufferAllocated(mem.size());
+    }
+
+    static void onSegmentRemove(HeapType *heap, size_t size) { heap->recordTempBufferFreed(size); }
+  };
+
+  struct TemporaryUploadMemoryInfo : TemporaryMemoryState<TemporaryUploadMemoryImeplementation>
+  {
+    using BaseType = TemporaryMemoryState<TemporaryUploadMemoryImeplementation>;
+
+    uint32_t uploadBufferUsage = 0;
+    // TODO make configurable
+    uint32_t uploadBufferUsageLimit = 256 * 1024 * 1024;
+    uint32_t tempUsage = 0;
+    // TODO make configurable
+    uint32_t tempUsageLimit = 256 << 20;
+
+    void shutdown(TemporaryUploadMemoryProvider *heap)
+    {
+      uploadBufferUsage = 0;
+      tempUsage = 0;
+
+      BaseType::shutdown(heap);
+    }
+  };
+
+  using TempMemoryStateWrapper = ContainerMutexWrapper<TemporaryUploadMemoryInfo, OSSpinlock>;
+  TempMemoryStateWrapper tempBuffer;
+
+  bool tryMoveTemporaryUploadStandbyBuffer(DXGIAdapter *adapter, ID3D12Device *device, ID3D12Resource *buffer,
+    AllocationFlags allocation_flags)
+  {
+    return tempBuffer.access()->tryMoveStandbyBuffer(this, adapter, device, buffer, allocation_flags);
+  }
+
+  bool tryMoveTemporaryUploadBuffer(DXGIAdapter *adapter, ID3D12Device *device, ID3D12Resource *buffer,
+    AllocationFlags allocation_flags)
+  {
+    return tempBuffer.access()->tryMoveBuffer(this, adapter, device, buffer, allocation_flags);
+  }
+
+  void completeFrameExecution(const CompletedFrameExecutionInfo &info, PendingForCompletedFrameData &data)
+  {
+    // sort to make free a bit faster by doing one buffer at a time
+    eastl::sort(begin(data.uploadBufferRefs), end(data.uploadBufferRefs));
+    {
+      auto tempBufferAccess = tempBuffer.access();
+      tempBufferAccess->free(this, data.uploadBufferRefs);
+      tempBufferAccess->uploadBufferUsage -= data.uploadBufferUsage;
+      tempBufferAccess->tempUsage -= data.tempUsage;
+    }
+    data.uploadBufferRefs.clear();
+    data.uploadBufferUsage = 0;
+    data.tempUsage = 0;
+
+    BaseType::completeFrameExecution(info, data);
+  }
+
+  void preRecovery()
+  {
+    tempBuffer.access()->shutdown(this);
+
+    BaseType::preRecovery();
+  }
+
+  void shutdown()
+  {
+    tempBuffer.access()->shutdown(this);
+
+    BaseType::shutdown();
+  }
+
+  template <typename T>
+  bool allTemporaryUsesCompleted(T visitable)
+  {
+    bool baseCompleted = BaseType::allTemporaryUsesCompleted(visitable);
+    bool hasComplted = true;
+    {
+      hasComplted = tempBuffer.access()->isAllFree();
+    }
+    if (!hasComplted)
+    {
+      auto tempBufferAccess = tempBuffer.access();
+      visitable([this, &tempBufferAccess](PendingForCompletedFrameData &data) {
+        if (data.uploadBufferRefs.empty())
+        {
+          return;
+        }
+        eastl::sort(begin(data.uploadBufferRefs), end(data.uploadBufferRefs));
+        {
+          tempBufferAccess->free(this, data.uploadBufferRefs);
+          tempBufferAccess->uploadBufferUsage -= data.uploadBufferUsage;
+          tempBufferAccess->tempUsage -= data.tempUsage;
+        }
+        data.uploadBufferRefs.clear();
+        data.uploadBufferUsage = 0;
+        data.tempUsage = 0;
+      });
+      hasComplted = tempBufferAccess->isAllFree();
+    }
+    return baseCompleted && hasComplted;
+  }
+
+public:
+  HostDeviceSharedMemoryRegionAllocationResult tryAllocateTempUpload(DXGIAdapter *adapter, ID3D12Device *device, size_t size,
+    size_t alignment, bool &should_flush)
+  {
+    auto tempBufferAccess = tempBuffer.access();
+    return tempBufferAccess->allocate(this, adapter, device, size, alignment)
+      .or_else([&, this](auto) {
+        ByteUnits reqSize{size};
+        logdbg("TemporaryUploadMemoryProvider::allocateTempUpload: Allocation failed, let's trim "
+               "heaps and try again. Size: %.2f %s, Error code: 0x%08X",
+          reqSize.units(), reqSize.name(), GetLastError());
+        tempBufferAccess->trim(this);
+        return tempBufferAccess->allocate(this, adapter, device, size, alignment);
+      })
+      .and_then([&](auto &&value) -> HostDeviceSharedMemoryRegionAllocationResult {
+        tempBufferAccess->tempUsage += value.range.size();
+        should_flush = tempBufferAccess->tempUsage > tempBufferAccess->tempUsageLimit;
+
+        if (should_flush)
+        {
+          ByteUnits currentUsage{tempBufferAccess->tempUsage};
+          ByteUnits usageLimit{tempBufferAccess->tempUsageLimit};
+          ByteUnits reqSize{size};
+          logdbg("DX12: Out of temp upload pool budget, usage %.2f %s of %.2f %s, while allocating %.2f %s, flushing.",
+            currentUsage.units(), currentUsage.name(), usageLimit.units(), usageLimit.name(), reqSize.units(), reqSize.name());
+        }
+        return eastl::move(value);
+      });
+  }
+
+  // Large push allocations (> 2 MiB) are redirected to temporary upload memory to avoid bloating the push ring.
+  // The temporary memory is automatically recorded for frame-completion cleanup.
+  HostDeviceSharedMemoryRegion allocatePushMemory(DXGIAdapter *adapter, Device &device, uint32_t size, uint32_t alignment);
+
+  HostDeviceSharedMemoryRegion allocateTempUpload(DXGIAdapter *adapter, Device &device, size_t size, size_t alignment,
+    bool &should_flush);
+
+  HostDeviceSharedMemoryRegion allocateTempUploadForUploadBuffer(DXGIAdapter *adapter, Device &device, size_t size, size_t alignment);
+
+  HostDeviceSharedMemoryRegionAllocationResult tryAllocateTempUploadForUploadBuffer(DXGIAdapter *adapter, ID3D12Device *device,
+    size_t size, size_t alignment);
+
+  void completeFrameRecording(const CompletedFrameRecordingInfo &info)
+  {
+    tempBuffer.access()->completeFrameRecording(this);
+    BaseType::completeFrameRecording(info);
+  }
+
+  void setTempBufferShrinkThresholdSize(size_t size)
+  {
+    auto tempBufferAccess = tempBuffer.access();
+    tempBufferAccess->nextBufferSizeShrinkThreshold = max(size, tempBufferAccess->min_buffer_size);
+  }
+
+  size_t getTemporaryUploadMemorySize() { return tempBuffer.access()->currentMemorySize(); }
+
+  void freeHostDeviceSharedMemoryRegionOnFrameCompletion(HostDeviceSharedMemoryRegion mem)
+  {
+    if (HostDeviceSharedMemoryRegion::Source::TEMPORARY == mem.source)
+    {
+      accessRecodingPendingFrameCompletion<PendingForCompletedFrameData>([buffer = mem.buffer, size = mem.range.size()](auto &data) {
+        data.uploadBufferRefs.push_back(buffer);
+        data.tempUsage += size;
+      });
+    }
+    else
+    {
+      BaseType::freeHostDeviceSharedMemoryRegionOnFrameCompletion(mem);
+    }
+  }
+
+  void freeHostDeviceSharedMemoryRegionForUploadBufferOnFrameCompletion(HostDeviceSharedMemoryRegion mem)
+  {
+    G_ASSERT(HostDeviceSharedMemoryRegion::Source::TEMPORARY == mem.source);
+    accessRecodingPendingFrameCompletion<PendingForCompletedFrameData>([buffer = mem.buffer, size = mem.range.size()](auto &data) {
+      data.uploadBufferRefs.push_back(buffer);
+      data.uploadBufferUsage += size;
+    });
+  }
+};
+
+class PersistentMemoryBase : public TemporaryUploadMemoryProvider
+{
+  using BaseType = TemporaryUploadMemoryProvider;
+
+protected:
+  template <typename T>
+  struct PersistentMemoryState : T
+  {
+    using HeapType = typename T::HeapType;
+    static constexpr HostDeviceSharedMemoryRegion::Source source_type = T::source_type;
+    static constexpr size_t buffer_alignment = T::buffer_alignment;
+    static constexpr DeviceMemoryClass memory_class = T::memory_class;
+
+    struct MemoryBufferHeap : BasicBuffer
+    {
+      dag::Vector<ValueRange<uint64_t>> freeRanges;
+
+      HostDeviceSharedMemoryRegion allocate(size_t size, size_t alignment)
+      {
+        HostDeviceSharedMemoryRegion result;
+        auto at = free_list_find_smallest_fit_aligned(freeRanges, size, alignment);
+        if (at != end(freeRanges))
+        {
+          auto range = make_value_range<uint64_t>(align_value<size_t>(at->front(), alignment), size);
+          auto p2 = at->cutOut(range);
+          if (at->empty())
+          {
+            if (p2.empty())
+            {
+              freeRanges.erase(at);
+            }
+            else
+            {
+              *at = p2;
+            }
+          }
+          else if (!p2.empty())
+          {
+            // move p2 after at, as on 'cutOut' this will always store the first of the two ranges
+            freeRanges.insert(at + 1, p2);
+          }
+
+          result.buffer = buffer.Get();
+          result.memoryLocation = static_cast<ResourceMemoryLocationWithGPUAndCPUAddress>(bufferMemory) + range.front();
+          result.range = range;
+          result.source = source_type;
+        }
+        return result;
+      }
+      bool free(ValueRange<uint64_t> range)
+      {
+        free_list_insert_and_coalesce(freeRanges, range);
+        return freeRanges.size() == 1 && freeRanges.front().size() == bufferMemory.size;
+      }
+    };
+
+    dag::Vector<MemoryBufferHeap> buffers;
+
+    void free(HeapType *heap, ID3D12Resource *res, ValueRange<uint64_t> range)
+    {
+      auto heapRef = eastl::find_if(begin(buffers), end(buffers),
+        [res](const auto &heap) //
+        { return res == heap.getResourcePtr(); });
+      G_ASSERT(heapRef != end(buffers));
+      if (heapRef != end(buffers))
+      {
+        if (heapRef->free(range))
+        {
+          T::onSegmentRemove(heap, heapRef->getBufferMemorySize());
+          heapRef->reset(heap, true);
+
+          buffers.erase(heapRef);
+        }
+      }
+    }
+
+    HostDeviceSharedMemoryRegion allocate(HeapType *heap, DXGIAdapter *adapter, ID3D12Device *device, size_t size, size_t alignment)
+    {
+      HostDeviceSharedMemoryRegion result;
+      for (auto &buffer : buffers)
+      {
+        auto result = buffer.allocate(size, alignment);
+        if (result)
+        {
+          return result;
+        }
+      }
+
+      MemoryBufferHeap newHeap;
+
+      D3D12_RESOURCE_DESC desc;
+      desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+      desc.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+      desc.Width = align_value<size_t>(size, buffer_alignment);
+      desc.Height = 1;
+      desc.DepthOrArraySize = 1;
+      desc.MipLevels = 1;
+      desc.Format = DXGI_FORMAT_UNKNOWN;
+      desc.SampleDesc.Count = 1;
+      desc.SampleDesc.Quality = 0;
+      desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+      desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+
+      D3D12_RESOURCE_ALLOCATION_INFO allocInfo;
+      allocInfo.SizeInBytes = desc.Width;
+      allocInfo.Alignment = desc.Alignment;
+
+      auto initialState = heap->propertiesToInitialState(D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_NONE, memory_class);
+
+      auto memoryProperties = heap->getProperties(D3D12_RESOURCE_FLAG_NONE, memory_class, allocInfo.Alignment);
+
+      auto allocationResult = heap->allocate(adapter, device, memoryProperties, allocInfo, {});
+
+      if (!allocationResult.has_value())
+      {
+        return result;
+      }
+
+      auto &allocation = allocationResult.value();
+
+      auto errorCode = newHeap.create(device, desc, allocation, initialState, true);
+      if (DX12_CHECK_FAIL(errorCode))
+      {
+        heap->free(allocation);
+        return result;
+      }
+
+      T::onSegmentAdd(heap, newHeap.getBufferMemory(), newHeap.getResourcePtr());
+
+      newHeap.freeRanges.push_back(make_value_range(0ull, desc.Width));
+      result = newHeap.allocate(size, alignment);
+      G_ASSERT(static_cast<bool>(result));
+      buffers.push_back(eastl::move(newHeap));
+      return result;
+    }
+
+    void shutdown(HeapType *heap)
+    {
+      for (auto &buffer : buffers)
+      {
+        buffer.reset(heap, true);
+      }
+      buffers.clear();
+    }
+
+    size_t currentMemorySize() const
+    {
+      return eastl::accumulate(begin(buffers), end(buffers), 0,
+        [](size_t value, auto &buffer) //
+        { return value + buffer.getBufferMemorySize(); });
+    }
+  };
+};
+
+class PersistentUploadMemoryProvider : public PersistentMemoryBase
+{
+  using BaseType = PersistentMemoryBase;
+
+protected:
+  struct PendingForCompletedFrameData : BaseType::PendingForCompletedFrameData
+  {
+    dag::Vector<HostDeviceSharedMemoryRegion> uploadMemoryFrees;
+  };
+
+  struct PersistentUploadMemoryImplementation
+  {
+    using HeapType = PersistentUploadMemoryProvider;
+    static constexpr HostDeviceSharedMemoryRegion::Source source_type = HostDeviceSharedMemoryRegion::Source::PERSISTENT_UPLOAD;
+    static constexpr size_t buffer_alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT * 256;
+    static constexpr DeviceMemoryClass memory_class = DeviceMemoryClass::HOST_RESIDENT_HOST_WRITE_ONLY_BUFFER;
+
+    static void onSegmentRemove(HeapType *heap, size_t size) { heap->recordPersistentUploadBufferFreed(size); }
+    static void onSegmentAdd(HeapType *heap, ResourceMemory memory, ID3D12Resource *buffer)
+    {
+      heap->updateMemoryRangeUse(memory, PersistentUploadBufferReference{buffer});
+      heap->recordPersistentUploadBufferAllocated(memory.size());
+    }
+    static void onSegmentAddNoLock(HeapType *heap, ResourceMemory memory, ID3D12Resource *buffer)
+    {
+      heap->updateMemoryRangeUseNoLock(memory, PersistentUploadBufferReference{buffer});
+      heap->recordPersistentUploadBufferAllocated(memory.size());
+    }
+  };
+
+  ContainerMutexWrapper<PersistentMemoryState<PersistentUploadMemoryImplementation>, OSSpinlock> uploadMemory;
+
+  void completeFrameExecution(const CompletedFrameExecutionInfo &info, PendingForCompletedFrameData &data)
+  {
+    {
+      auto uploadMemoryAccess = uploadMemory.access();
+      // TODO data can be sorted by buffer pointer to improve search for heap
+      for (auto &&buf : data.uploadMemoryFrees)
+      {
+        uploadMemoryAccess->free(this, buf.buffer, buf.range);
+        recordPersistentUploadMemoryFreed(buf.range.size());
+      }
+    }
+    data.uploadMemoryFrees.clear();
+    BaseType::completeFrameExecution(info, data);
+  }
+
+  void preRecovery()
+  {
+    uploadMemory.access()->shutdown(this);
+
+    BaseType::preRecovery();
+  }
+
+  void shutdown()
+  {
+    uploadMemory.access()->shutdown(this);
+
+    BaseType::shutdown();
+  }
+
+public:
+  HostDeviceSharedMemoryRegion allocatePersistentUploadMemory(DXGIAdapter *adapter, Device &device, size_t size, size_t alignment);
+
+  size_t getPersistentUploadMemorySize() { return uploadMemory.access()->currentMemorySize(); }
+
+  void freeHostDeviceSharedMemoryRegionOnFrameCompletion(HostDeviceSharedMemoryRegion mem)
+  {
+    if (HostDeviceSharedMemoryRegion::Source::PERSISTENT_UPLOAD == mem.source)
+    {
+      accessRecodingPendingFrameCompletion<PendingForCompletedFrameData>([=](auto &data) { data.uploadMemoryFrees.push_back(mem); });
+    }
+    else
+    {
+      BaseType::freeHostDeviceSharedMemoryRegionOnFrameCompletion(mem);
+    }
+  }
+};
+
+class PersistentReadBackMemoryProvider : public PersistentUploadMemoryProvider
+{
+  using BaseType = PersistentUploadMemoryProvider;
+
+protected:
+  struct PendingForCompletedFrameData : BaseType::PendingForCompletedFrameData
+  {
+    dag::Vector<HostDeviceSharedMemoryRegion> readBackFrees;
+  };
+
+  struct PersistentReadBackMemoryImplementation
+  {
+    using HeapType = PersistentReadBackMemoryProvider;
+    static constexpr HostDeviceSharedMemoryRegion::Source source_type = HostDeviceSharedMemoryRegion::Source::PERSISTENT_READ_BACK;
+    static constexpr size_t buffer_alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT * 16;
+    static constexpr DeviceMemoryClass memory_class = DeviceMemoryClass::READ_BACK_BUFFER;
+
+    static void onSegmentRemove(HeapType *heap, size_t size) { heap->recordPersistentReadBackBufferFreed(size); }
+    static void onSegmentAdd(HeapType *heap, ResourceMemory memory, ID3D12Resource *buffer)
+    {
+      heap->updateMemoryRangeUse(memory, PersistentReadBackBufferReference{buffer});
+      heap->recordPersistentReadBackBufferAllocated(memory.size());
+    }
+    static void onSegmentAddNoLock(HeapType *heap, ResourceMemory memory, ID3D12Resource *buffer)
+    {
+      heap->updateMemoryRangeUseNoLock(memory, PersistentReadBackBufferReference{buffer});
+      heap->recordPersistentReadBackBufferAllocated(memory.size());
+    }
+  };
+
+  ContainerMutexWrapper<PersistentMemoryState<PersistentReadBackMemoryImplementation>, OSSpinlock> readBackMemory;
+
+  void completeFrameExecution(const CompletedFrameExecutionInfo &info, PendingForCompletedFrameData &data)
+  {
+    {
+      auto readBackMemoryAccess = readBackMemory.access();
+      // TODO data can be sorted by buffer pointer to improve search for heap
+      for (auto &&buf : data.readBackFrees)
+      {
+        readBackMemoryAccess->free(this, buf.buffer, buf.range);
+        recordPersistentReadBackMemoryFreed(buf.range.size());
+      }
+    }
+    data.readBackFrees.clear();
+
+    BaseType::completeFrameExecution(info, data);
+  }
+
+  void preRecovery()
+  {
+    readBackMemory.access()->shutdown(this);
+
+    BaseType::preRecovery();
+  }
+
+  void shutdown()
+  {
+    readBackMemory.access()->shutdown(this);
+
+    BaseType::shutdown();
+  }
+
+public:
+  HostDeviceSharedMemoryRegion allocatePersistentReadBack(DXGIAdapter *adapter, Device &device, size_t size, size_t alignment);
+
+  size_t getPersistentReadBackMemorySize() { return readBackMemory.access()->currentMemorySize(); }
+
+  void freeHostDeviceSharedMemoryRegionOnFrameCompletion(HostDeviceSharedMemoryRegion mem)
+  {
+    if (HostDeviceSharedMemoryRegion::Source::PERSISTENT_READ_BACK == mem.source)
+    {
+      accessRecodingPendingFrameCompletion<PendingForCompletedFrameData>([=](auto &data) { data.readBackFrees.push_back(mem); });
+    }
+    else
+    {
+      BaseType::freeHostDeviceSharedMemoryRegionOnFrameCompletion(mem);
+    }
+  }
+};
+
+class PersistentBidirectionalMemoryProvider : public PersistentReadBackMemoryProvider
+{
+  using BaseType = PersistentReadBackMemoryProvider;
+
+protected:
+  struct PendingForCompletedFrameData : BaseType::PendingForCompletedFrameData
+  {
+    dag::Vector<HostDeviceSharedMemoryRegion> bidirectionalFrees;
+  };
+
+  struct PersistentBidirectionalMemoryImplementation
+  {
+    using HeapType = PersistentBidirectionalMemoryProvider;
+    static constexpr HostDeviceSharedMemoryRegion::Source source_type = HostDeviceSharedMemoryRegion::Source::PERSISTENT_BIDIRECTIONAL;
+    static constexpr size_t buffer_alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT * 128;
+    static constexpr DeviceMemoryClass memory_class = DeviceMemoryClass::BIDIRECTIONAL_BUFFER;
+
+    static void onSegmentRemove(HeapType *heap, size_t size) { heap->recordPersistentBidirectionalBufferFreed(size); }
+    static void onSegmentAdd(HeapType *heap, ResourceMemory memory, ID3D12Resource *buffer)
+    {
+      heap->updateMemoryRangeUse(memory, PersistentBidirectionalBufferReference{buffer});
+      heap->recordPersistentBidirectionalBufferAllocated(memory.size());
+    }
+    static void onSegmentAddNoLock(HeapType *heap, ResourceMemory memory, ID3D12Resource *buffer)
+    {
+      heap->updateMemoryRangeUseNoLock(memory, PersistentBidirectionalBufferReference{buffer});
+      heap->recordPersistentBidirectionalBufferAllocated(memory.size());
+    }
+  };
+
+  ContainerMutexWrapper<PersistentMemoryState<PersistentBidirectionalMemoryImplementation>, OSSpinlock> bidirectionalMemory;
+
+  void completeFrameExecution(const CompletedFrameExecutionInfo &info, PendingForCompletedFrameData &data)
+  {
+    {
+      auto bidirectionalMemoryAccess = bidirectionalMemory.access();
+      // TODO data can be sorted by buffer pointer to improve search for heap
+      for (auto &&buf : data.bidirectionalFrees)
+      {
+        bidirectionalMemoryAccess->free(this, buf.buffer, buf.range);
+        recordPersistentBidirectionalMemoryFreed(buf.range.size());
+      }
+    }
+    data.bidirectionalFrees.clear();
+
+    BaseType::completeFrameExecution(info, data);
+  }
+
+  void preRecovery()
+  {
+    bidirectionalMemory.access()->shutdown(this);
+
+    BaseType::preRecovery();
+  }
+
+  void shutdown()
+  {
+    bidirectionalMemory.access()->shutdown(this);
+
+    BaseType::shutdown();
+  }
+
+public:
+  HostDeviceSharedMemoryRegion allocatePersistentBidirectional(DXGIAdapter *adapter, Device &device, size_t size, size_t alignment);
+
+  size_t getPersistentBidirectionalMemorySize() { return bidirectionalMemory.access()->currentMemorySize(); }
+
+  void freeHostDeviceSharedMemoryRegionOnFrameCompletion(HostDeviceSharedMemoryRegion mem)
+  {
+    if (HostDeviceSharedMemoryRegion::Source::PERSISTENT_BIDIRECTIONAL == mem.source)
+    {
+      accessRecodingPendingFrameCompletion<PendingForCompletedFrameData>([=](auto &data) { data.bidirectionalFrees.push_back(mem); });
+    }
+    else
+    {
+      BaseType::freeHostDeviceSharedMemoryRegionOnFrameCompletion(mem);
+    }
+  }
+};
+} // namespace drv3d_dx12::resource_manager

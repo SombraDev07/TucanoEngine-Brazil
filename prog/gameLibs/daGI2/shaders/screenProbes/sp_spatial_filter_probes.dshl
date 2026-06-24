@@ -1,0 +1,14 @@
+include "sp_calc_radiance_quality.dshl"
+int dagi_screenprobes_filter_quality = 1;
+interval dagi_screenprobes_filter_quality: simple < 1, use_angle;
+
+macro SP_SPATIAL_FILTER_PROBES(code)
+  hlsl(code)
+  {
+    ##if dagi_screenprobes_filter_quality == use_angle
+      #define SP_USE_ANGLE_FILTERING 1
+    ##endif
+    #include "screenprobes_spatial_filtering.hlsl"
+  }
+endmacro
+

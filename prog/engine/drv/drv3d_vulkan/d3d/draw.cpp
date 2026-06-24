@@ -1,0 +1,119 @@
+// Copyright (C) Gaijin Games KFT.  All rights reserved.
+
+// draw commands implementation
+#include <drv/3d/tuc_consts_base.h>
+#include <drv/3d/tuc_draw.h>
+#include <perfMon/tuc_graphStat.h>
+#include "vulkan_api.h"
+#include "globals.h"
+#include "frontend.h"
+#include "global_lock.h"
+#include "global_const_buffer.h"
+#include "translate_d3d_to_vk.h"
+#include "device_context.h"
+#include "buffer.h"
+#include "frontend_pod_state.h"
+#include "backend/cmd/draw_dispatch.h"
+
+using namespace drv3d_vulkan;
+
+namespace
+{
+
+// stolen from dx11 backend
+static inline uint32_t nprim_to_nverts(uint32_t prim_type, uint32_t numprim)
+{
+  // table look-up: 4 bits per entry [2b mul 2bit add]
+  static const uint64_t table = (0x0ULL << (4 * PRIM_POINTLIST))          //*1+0 00/00
+                                | (0x4ULL << (4 * PRIM_LINELIST))         //*2+0 01/00
+                                | (0x1ULL << (4 * PRIM_LINESTRIP))        //*1+1 00/01
+                                | (0x8ULL << (4 * PRIM_TRILIST))          //*3+0 10/00
+                                | (0x2ULL << (4 * PRIM_TRISTRIP))         //*1+2 00/10
+                                | (0x2ULL << (4 * PRIM_TRIFAN))           //*1+2 00/10
+                                | (0xcULL << (4 * PRIM_4_CONTROL_POINTS)) //*4+0 11/00
+    ;
+
+  const uint32_t code = uint32_t((table >> (prim_type * 4)) & 0x0f);
+  return numprim * ((code >> 2) + 1) + (code & 3);
+}
+
+static void update_draw_stats(int prims, int instances)
+{
+  Stat3D::updateDrawPrim();
+  if (prims)
+    Stat3D::updateTriangles(prims * instances);
+  if (instances > 1)
+    Stat3D::updateInstances(instances);
+  ++Frontend::State::pod.drawsCount;
+}
+
+static VkPrimitiveTopology before_draw(int type)
+{
+  VERIFY_GLOBAL_LOCK_ACQUIRED();
+  Frontend::GCB.flushGraphics(Globals::ctx);
+  return translate_primitive_topology_to_vulkan(type);
+}
+
+} // anonymous namespace
+
+bool d3d::draw_base(int type, int start, int numprim, uint32_t num_instances, uint32_t start_instance)
+{
+  VkPrimitiveTopology topology = before_draw(type);
+  uint32_t nverts = nprim_to_nverts(type, numprim);
+
+  Globals::ctx.dispatchPipeline<CmdDraw>({topology, (uint32_t)start, nverts, start_instance, num_instances}, "draw_base");
+
+  update_draw_stats(numprim, num_instances);
+  return true;
+}
+
+bool d3d::drawind_base(int type, int startind, int numprim, int base_vertex, uint32_t num_instances, uint32_t start_instance)
+{
+  D3D_CONTRACT_ASSERT(num_instances > 0);
+  VkPrimitiveTopology topology = before_draw(type);
+  uint32_t nverts = nprim_to_nverts(type, numprim);
+
+  Globals::ctx.dispatchPipeline<CmdDrawIndexed>(
+    {topology, (uint32_t)startind, nverts, max(base_vertex, 0), start_instance, num_instances}, "drawind_base");
+
+  update_draw_stats(numprim, num_instances);
+  return true;
+}
+
+bool d3d::draw_indirect(int prim_type, Sbuffer *args, uint32_t byte_offset)
+{
+  return d3d::multi_draw_indirect(prim_type, args, 1, sizeof(VkDrawIndirectCommand), byte_offset);
+}
+
+bool d3d::draw_indexed_indirect(int prim_type, Sbuffer *args, uint32_t byte_offset)
+{
+  return d3d::multi_draw_indexed_indirect(prim_type, args, 1, sizeof(VkDrawIndexedIndirectCommand), byte_offset);
+}
+
+bool d3d::multi_draw_indirect(int prim_type, Sbuffer *args, uint32_t draw_count, uint32_t stride_bytes, uint32_t byte_offset)
+{
+  D3D_CONTRACT_ASSERTF(args != nullptr, "multi_draw_indirect with nullptr buffer is invalid");
+  D3D_CONTRACT_ASSERTF(args->getFlags() & SBCF_MISC_DRAWINDIRECT, "multi_draw_indirect buffer is not usable as indirect buffer");
+  VkPrimitiveTopology topology = before_draw(prim_type);
+  GenericBufferInterface *buffer = (GenericBufferInterface *)args;
+
+  Globals::ctx.dispatchPipeline<CmdDrawIndirect>({topology, draw_count, buffer->getBufferRef(), byte_offset, stride_bytes},
+    "multi_draw_indirect");
+  update_draw_stats(0, 0);
+  return true;
+}
+
+bool d3d::multi_draw_indexed_indirect(int prim_type, Sbuffer *args, uint32_t draw_count, uint32_t stride_bytes, uint32_t byte_offset)
+{
+  D3D_CONTRACT_ASSERTF(args != nullptr, "multi_draw_indexed_indirect with nullptr buffer is invalid");
+  D3D_CONTRACT_ASSERTF(args->getFlags() & SBCF_MISC_DRAWINDIRECT,
+    "multi_draw_indexed_indirect buffer is not usable as indirect buffer");
+  VkPrimitiveTopology topology = before_draw(prim_type);
+  GenericBufferInterface *buffer = (GenericBufferInterface *)args;
+
+  Globals::ctx.dispatchPipeline<CmdDrawIndexedIndirect>({topology, draw_count, buffer->getBufferRef(), byte_offset, stride_bytes},
+    "multi_draw_indexed_indirect");
+
+  update_draw_stats(0, 0);
+  return true;
+}

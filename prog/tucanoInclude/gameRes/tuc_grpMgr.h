@@ -1,0 +1,20 @@
+//
+// Tucano Engine 6.5
+// Copyright (C) Gaijin Games KFT.  All rights reserved.
+//
+#pragma once
+
+#include <gameRes/tuc_gameResources.h>
+
+#include <util/tuc_string.h>
+#include <generic/tuc_tab.h>
+
+//! returns list of accesible resources
+void get_loaded_game_resource_names(Tab<String> &names);
+
+//! returns name of resource type
+const char *get_resource_type_name(unsigned id);
+
+//! returns list of GRPs needed to load all specified resources
+//! (optionally, with all referenced resources)
+void get_used_gameres_packs(dag::ConstSpan<const char *> needed_res, bool check_ref, Tab<String> &out_grp_filenames);

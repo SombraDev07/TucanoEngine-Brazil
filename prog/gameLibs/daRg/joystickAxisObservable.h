@@ -1,0 +1,27 @@
+// Copyright (C) Gaijin Games KFT.  All rights reserved.
+#pragma once
+
+#include <quirrel/frp/tuc_frp.h>
+
+
+namespace darg
+{
+
+class GuiScene;
+
+class JoystickAxisObservable : public sqfrp::WatchedHandle
+{
+public:
+  JoystickAxisObservable(GuiScene *gui_scene);
+
+  float getValue() { return value; }
+  void update(float val);
+
+public:
+  float value = 0;
+  float lastNotifiedVal = 1e6f;
+  float resolution = 0.01f;
+  float deadzone = 0.1f;
+};
+
+} // namespace darg

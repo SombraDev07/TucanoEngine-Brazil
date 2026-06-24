@@ -1,0 +1,10 @@
+//
+// Tucano Engine 6.5
+// Copyright (C) Gaijin Games KFT.  All rights reserved.
+//
+#pragma once
+
+void enable_diffuse_mipmaps_debug(bool en);
+void dump_unused_shader_variants();
+void dump_shader_statistics(const char *filename);
+void enable_assert_on_shader_mat_vars(bool en);

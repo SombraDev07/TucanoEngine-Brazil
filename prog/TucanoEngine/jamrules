@@ -1,0 +1,6 @@
+# Supa Tucano Engine - Global Jamrules
+# Shared by both Runtime and Editor targets
+
+TucanoProject ;
+
+# End of rules

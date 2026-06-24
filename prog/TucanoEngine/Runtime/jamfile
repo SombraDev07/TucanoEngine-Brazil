@@ -1,0 +1,21 @@
+Root = ../../.. ;
+Location = prog/TucanoEngine/Runtime ;
+ConsoleExe = yes ;
+TargetType = exe ;
+Target = TucanoRuntime ;
+OutDir = $(Root)/$(Location) ;
+
+Sources = 
+  ../main.cpp
+;
+
+UseProgLibs =
+  engine/memory
+  engine/kernel
+  engine/osApiWrappers
+  engine/perfMon/daProfilerStub
+  engine/baseUtil
+  3rdPartyLibs/eastl
+;
+
+include $(Root)/prog/_jBuild/build.jam ;
